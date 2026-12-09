@@ -233,8 +233,10 @@ pushing:
 
 ```sh
 jq empty versions.json
-bash -n scripts/*.sh
-shellcheck scripts/*.sh
+bash -n scripts/*.sh scripts/lib/*.sh
+# -x: check-update.sh and check-os-compat.sh source scripts/lib/dockerhub.sh,
+# and without it shellcheck cannot see the functions they call.
+shellcheck -x scripts/*.sh scripts/lib/*.sh
 for f in .github/workflows/*.y*ml; do ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$f"; done
 ```
 

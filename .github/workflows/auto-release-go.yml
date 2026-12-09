@@ -32,12 +32,9 @@ jobs:
     outputs:
       go_version: ${{ steps.parse.outputs.go_version }}
       bumped_versions: ${{ steps.parse.outputs.bumped_versions }}
-      major_minor: ${{ steps.parse.outputs.major_minor }}
       updated_majors: ${{ steps.parse.outputs.updated_majors }}
       latest_major: ${{ steps.parse.outputs.latest_major }}
-      latest_version: ${{ steps.parse.outputs.latest_version }}
       publish_latest: ${{ steps.parse.outputs.publish_latest }}
-      builder_tag: ${{ steps.parse.outputs.builder_tag }}
       branch_name: ${{ steps.parse.outputs.branch_name }}
       go_changed: ${{ steps.parse.outputs.go_changed }}
       skip: ${{ steps.parse.outputs.skip }}
@@ -52,7 +49,12 @@ jobs:
         id: check
         env:
           TOOLS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.tools_only == true }}
+        # `tee` keeps the log for the step output. Without pipefail its status is
+        # tee's, so a script that died mid-way still reported success — and a
+        # death after the first tool bump committed a partial update with
+        # nothing in the PR saying so.
         run: |
+          set -o pipefail
           if [ "$TOOLS_ONLY" = "true" ]; then
             echo "manual tools-only update"
             bash scripts/check-update.sh --tools-only | tee /tmp/check-update.log
@@ -61,10 +63,12 @@ jobs:
           fi
           # consume machine-readable versions block printed by the script
           VERSIONS=$(sed -n '/^##VERSIONS##$/,$p' /tmp/check-update.log)
-          GO_VERSION=$(echo "$VERSIONS" | grep '^GO_VERSION=' | cut -d= -f2)
+          GO_VERSION=$(echo "$VERSIONS" | grep '^GO_VERSION=' | cut -d= -f2 || true)
           UPDATED_MAJORS=$(echo "$VERSIONS" | grep '^UPDATED_MAJORS=' | cut -d= -f2 || true)
+          GO_CHANGED=$(echo "$VERSIONS" | grep '^GO_CHANGED=' | cut -d= -f2 || true)
           echo "go_version=${GO_VERSION}" >> "$GITHUB_OUTPUT"
           echo "updated_majors=${UPDATED_MAJORS:-}" >> "$GITHUB_OUTPUT"
+          echo "go_changed=${GO_CHANGED:-false}" >> "$GITHUB_OUTPUT"
           echo "Detected Go version: ${GO_VERSION}"
 
       - name: Compare and prepare
@@ -73,6 +77,7 @@ jobs:
           TOOLS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.tools_only == true }}
           CHECK_UPDATED_MAJORS: ${{ steps.check.outputs.updated_majors }}
           CHECK_GO_VERSION: ${{ steps.check.outputs.go_version }}
+          CHECK_GO_CHANGED: ${{ steps.check.outputs.go_changed }}
         run: |
           # Dockerfile.tools carries tool bumps and is committed below,
           # so the skip check must watch it too.
@@ -95,12 +100,8 @@ jobs:
             HIGHEST=$(jq -r '.supported[-1]' versions.json)
             LATEST_VERSION=$(jq -r --arg m "$HIGHEST" '.releases[$m].version // empty' versions.json)
             echo "latest_major=${HIGHEST}" >> "$GITHUB_OUTPUT"
-            echo "latest_version=${LATEST_VERSION}" >> "$GITHUB_OUTPUT"
             echo "go_version=${LATEST_VERSION#go}" >> "$GITHUB_OUTPUT"
-            echo "major_minor=${HIGHEST}" >> "$GITHUB_OUTPUT"
-            echo "builder_tag=v${LATEST_VERSION#go}-0" >> "$GITHUB_OUTPUT"
             echo "updated_majors=${UPDATED_MAJORS}" >> "$GITHUB_OUTPUT"
-            echo "Updated majors: ${UPDATED_MAJORS}"
             exit 0
           fi
 
@@ -109,9 +110,11 @@ jobs:
             NEW_GO="$CHECK_GO_VERSION"
             UPDATED_MAJORS="${NEW_GO#go}"; UPDATED_MAJORS="${UPDATED_MAJORS%.*}"
           fi
-          echo "go_changed=true" >> "$GITHUB_OUTPUT"
+          # The script's own answer, not a hardcoded "true": it is false when a
+          # bump was deferred because Docker Hub has not published the base
+          # image yet, and the tool updates must not run in that case either.
+          echo "go_changed=${CHECK_GO_CHANGED:-true}" >> "$GITHUB_OUTPUT"
           echo "updated_majors=${UPDATED_MAJORS}" >> "$GITHUB_OUTPUT"
-          echo "Updated majors: ${UPDATED_MAJORS}"
 
           # branch name from the highest updated major's full version
           HIGHEST_UPDATED=$(echo "$UPDATED_MAJORS" | tr ',' '\n' | sort -V | tail -1)
@@ -123,14 +126,10 @@ jobs:
           echo "branch_name=auto-release/go-${UPDATED_VERSION#go}" >> "$GITHUB_OUTPUT"
 
           echo "go_version=${UPDATED_VERSION#go}" >> "$GITHUB_OUTPUT"
-          echo "major_minor=${HIGHEST_UPDATED}" >> "$GITHUB_OUTPUT"
-          echo "builder_tag=v${UPDATED_VERSION#go}-0" >> "$GITHUB_OUTPUT"
 
           # latest only when the highest supported major is among the updated
           HIGHEST=$(jq -r '.supported[-1]' versions.json)
           echo "latest_major=${HIGHEST}" >> "$GITHUB_OUTPUT"
-          LATEST_VERSION=$(jq -r --arg m "$HIGHEST" '.releases[$m].version // empty' versions.json)
-          echo "latest_version=${LATEST_VERSION}" >> "$GITHUB_OUTPUT"
           if echo "$UPDATED_MAJORS" | tr ',' '\n' | grep -qx "$HIGHEST"; then
             echo "publish_latest=true" >> "$GITHUB_OUTPUT"
           else

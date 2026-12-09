@@ -269,8 +269,11 @@ for v in "${versions[@]}"; do
       sed -E "s/^v${escaped}-//" | sort -n | tail -1 || true)
     rev=$(( ${highest:--1} + 1 ))
   fi
+  # Canonical integer, no leading zeros — the same rule builder.yml and
+  # release-golang-cross.yml enforce. `-00` passes a bare digit check, then
+  # both publishers reject the tag and the release produces no images at all.
   case "${rev}" in
-    '' | *[!0-9]*) die "--revision must be a number, got '${rev}'" ;;
+    '' | *[!0-9]* | 0?*) die "--revision must be a non-negative integer without leading zeros, got '${rev}'" ;;
   esac
 
   tag="v${bare}-${rev}"

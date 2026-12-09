@@ -17,6 +17,9 @@ set -euo pipefail
 REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "${REPO_ROOT}"
 
+# shellcheck source=scripts/lib/dockerhub.sh
+. "${REPO_ROOT}/scripts/lib/dockerhub.sh"
+
 VERBOSE=false
 [[ "${1:-}" == "--verbose" ]] && VERBOSE=true
 
@@ -28,19 +31,36 @@ fi
 
 missing=0
 checked=0
+skipped=0
 
 check_http() {
-  # $1 = label, $2 = URL; 200/302 = OK, anything else = MISS
+  # $1 = label, $2 = URL. 200/302 = OK, 404 = MISS, anything else = SKIP.
+  #
+  # 403/429/5xx are the check failing, not the reference disappearing: an
+  # unauthenticated api.github.com allows 60 requests/hour per IP and shared
+  # runner addresses exhaust it constantly, which used to be reported as drift
+  # and opened a false issue against a healthy repo.
   local label="$1" url="$2" code
-  code=$(curl -s -o /dev/null -w '%{http_code}' -L "${url}")
-  checked=$((checked + 1))
-  if [[ "${code}" == "200" || "${code}" == "302" ]]; then
+  code=$(curl -s -o /dev/null -w '%{http_code}' -L \
+    --retry 3 --retry-delay 2 --max-time 30 "${url}") || code=000
+  case "${code}" in
+  200 | 302)
+    checked=$((checked + 1))
     ${VERBOSE} && echo "OK   ${label}"
     return 0
-  fi
-  echo "MISS ${label} (HTTP ${code})"
-  missing=$((missing + 1))
-  return 1
+    ;;
+  404)
+    checked=$((checked + 1))
+    echo "MISS ${label} (HTTP 404)"
+    missing=$((missing + 1))
+    return 1
+    ;;
+  *)
+    skipped=$((skipped + 1))
+    echo "SKIP ${label} (HTTP ${code}, could not verify)"
+    return 0
+    ;;
+  esac
 }
 
 # --- 1. golang official image tags (Docker Hub) ---
@@ -52,9 +72,26 @@ TAGS=$(jq -r '
   $v.codenames[] | "\($bare)-\(.)"
 ' "${VERSIONS_JSON}")
 
+# Same probe check-update.sh gates a bump on, so the two can never disagree
+# about whether a base image exists.
 for tag in ${TAGS}; do
-  check_http "golang:${tag}" \
-    "https://hub.docker.com/v2/repositories/library/golang/tags/${tag}" || true
+  rc=0
+  dockerhub_golang_image_published "${tag%-*}" "${tag##*-}" || rc=$?
+  case "${rc}" in
+  0)
+    checked=$((checked + 1))
+    ${VERBOSE} && echo "OK   golang:${tag}"
+    ;;
+  1)
+    checked=$((checked + 1))
+    echo "MISS golang:${tag}"
+    missing=$((missing + 1))
+    ;;
+  *)
+    skipped=$((skipped + 1))
+    echo "SKIP golang:${tag} (could not query the registry)"
+    ;;
+  esac
 done
 
 # --- 2. osx-sdk image tags (ghcr.io) ---
@@ -83,8 +120,27 @@ fi
 echo "== osxcross commit =="
 OSX_CROSS_COMMIT=$(grep '^ARG OSX_CROSS_COMMIT=' Dockerfile.builder 2>/dev/null | sed 's/ARG OSX_CROSS_COMMIT=//' || true)
 if [[ -n "${OSX_CROSS_COMMIT}" ]]; then
-  check_http "osxcross commit ${OSX_CROSS_COMMIT:0:8}" \
-    "https://api.github.com/repos/tpoechtrager/osxcross/commits/${OSX_CROSS_COMMIT}" || true
+  # GITHUB_TOKEN raises the unauthenticated 60/hour limit; without it the
+  # request is likely to 403 on a shared runner and land in SKIP.
+  api_code=$(curl -s -o /dev/null -w '%{http_code}' -L \
+    --retry 3 --retry-delay 2 --max-time 30 \
+    ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
+    "https://api.github.com/repos/tpoechtrager/osxcross/commits/${OSX_CROSS_COMMIT}") || api_code=000
+  case "${api_code}" in
+  200)
+    checked=$((checked + 1))
+    ${VERBOSE} && echo "OK   osxcross commit ${OSX_CROSS_COMMIT:0:8}"
+    ;;
+  404)
+    checked=$((checked + 1))
+    echo "MISS osxcross commit ${OSX_CROSS_COMMIT:0:8} (HTTP 404)"
+    missing=$((missing + 1))
+    ;;
+  *)
+    skipped=$((skipped + 1))
+    echo "SKIP osxcross commit ${OSX_CROSS_COMMIT:0:8} (HTTP ${api_code}, could not verify)"
+    ;;
+  esac
 fi
 
 # --- 4. zig release archive ---
@@ -98,11 +154,11 @@ fi
 
 # --- 5. OSX SDK path vs osx-sdk image content ---
 # Dockerfile.zig unpacks whatever SDK the pinned osx-sdk:<OSK_SDK> image ships
-# and normalizes it to /osxcross/MacOSX.sdk (ENV OSX_SDK_PATH). The tarball
-# must exist in the image: e.g. tag macos-13 currently carries
-# MacOSX14.sdk.tar.xz (the GitHub macos-13 runner's Xcode SDK is 14), while
-# tag v13 carries MacOSX13.sdk.tar.xz. If the tag mapping drifts, darwin cgo
-# builds silently break — so verify the tarball actually exists here.
+# and normalizes it to /osxcross/MacOSX.sdk (ENV OSX_SDK_PATH), so a drill-down
+# is only a problem if the image stops shipping a tarball at all. Presence is
+# the assertion; the image cannot be inspected without a local pull, and a pull
+# failure is a SKIP, not drift. The tag-to-SDK mapping itself (macos-13 ships
+# MacOSX14.sdk) is recorded in Dockerfile.zig and is not re-derived here.
 echo "== OSX SDK path consistency =="
 for df in Dockerfile.zig Dockerfile.builder; do
   [[ -f "${df}" ]] || continue
@@ -117,21 +173,17 @@ for df in Dockerfile.zig Dockerfile.builder; do
   SHIPPED=$(docker history "ghcr.io/gythialy/osx-sdk:${OSK_TAG}" --no-trunc \
     --format '{{.CreatedBy}}' 2>/dev/null \
     | grep -o 'MacOSX[0-9]*\.sdk\.tar\.xz' | head -1 || true)
-  checked=$((checked + 1))
   if [[ -z "${SHIPPED}" ]]; then
+    skipped=$((skipped + 1))
     echo "SKIP ${df}: cannot inspect osx-sdk:${OSK_TAG} (not pulled locally)"
     continue
   fi
-  if [[ -n "${SHIPPED}" ]]; then
-    ${VERBOSE} && echo "OK   ${df}: osx-sdk:${OSK_TAG} ships ${SHIPPED}"
-  else
-    echo "MISS ${df}: no SDK tarball found in osx-sdk:${OSK_TAG}"
-    missing=$((missing + 1))
-  fi
+  checked=$((checked + 1))
+  ${VERBOSE} && echo "OK   ${df}: osx-sdk:${OSK_TAG} ships ${SHIPPED}"
 done
 
 echo
-echo "checked ${checked} references, ${missing} missing"
+echo "checked ${checked} references, ${missing} missing, ${skipped} unverifiable"
 
 if [[ "${missing}" -gt 0 ]]; then
   echo "ERROR: build compatibility drift detected"

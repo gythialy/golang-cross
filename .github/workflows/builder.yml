@@ -251,11 +251,17 @@ jobs:
   # image that was only --load'ed into the local daemon of another job.
   build-tools:
     needs: load-versions
+    runs-on: ubuntu-latest
     strategy:
+      # One leg per major x codename. Without this, the first leg to fail
+      # cancels the rest and the run only shows one red job — v1.26.12-0 lost
+      # its bookworm leg that way when trixie's base image was not on Docker
+      # Hub yet, hiding that bookworm (which WAS published) never got built.
+      # Every leg is independent and pushed separately, so let them all report.
+      fail-fast: false
       matrix:
         include: ${{ fromJson(needs.load-versions.outputs.matrix_tools) }}
 
-    runs-on: ubuntu-latest
     continue-on-error: false
 
     permissions:
