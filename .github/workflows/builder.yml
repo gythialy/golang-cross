@@ -349,8 +349,11 @@ jobs:
             OS_CODENAME=${{ matrix.codename }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Explicit scope: the gha backend defaults every build in the repo
+          # to one `buildkit` cache object and they overwrite each other, so
+          # this job's layers were evicting the zig/release ones.
+          cache-from: type=gha,scope=tools
+          cache-to: type=gha,mode=max,scope=tools
 
       - name: Sign the images
         # Always pushed above, so a missing digest means an action regression.
@@ -521,9 +524,9 @@ jobs:
           # 7-day TTL, doesn't count against the 10 GB Actions cache quota);
           # zig layers change with every Go patch so gha cache is enough.
           cache-from: |
-            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha' }}
+            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha,scope=zig' }}
           cache-to: |
-            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha,mode=max' }}
+            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha,mode=max,scope=zig' }}
 
       - name: Sign the images
         if: inputs.push_images != false

@@ -452,8 +452,13 @@ jobs:
             BUILDER_TAG=${{ steps.params.outputs.builder_tag }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Own scope, and reuse the osxcross registry cache builder.yml
+          # maintains — this job builds Dockerfile FROM that builder, so its
+          # layers are exactly what that cache holds.
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-osxcross-${{ matrix.codename }}
+            type=gha,scope=release
+          cache-to: type=gha,mode=max,scope=release
 
       - name: Sign the images
         run: |

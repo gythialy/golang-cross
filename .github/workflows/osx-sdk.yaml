@@ -140,6 +140,13 @@ jobs:
         run: |
           sdk_file=$(find sdk -name "MacOSX*.sdk.tar.xz" | head -n 1)
           sdk_file="${sdk_file#sdk/}"
+          # Dockerfile.osx_sdk is FROM scratch and COPYs this path: an empty
+          # value collapses the source to "./" and silently copies the whole
+          # build context into the image instead of failing.
+          if [ -z "${sdk_file}" ]; then
+            echo "no MacOSX*.sdk.tar.xz in sdk/; the SDK build produced nothing" >&2
+            exit 1
+          fi
           echo "sdk_file=${sdk_file}" >> "$GITHUB_OUTPUT"
 
       - name: Stage SDK into build context
@@ -173,5 +180,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=osx-sdk
+          cache-to: type=gha,mode=max,scope=osx-sdk
