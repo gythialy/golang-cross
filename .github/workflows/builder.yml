@@ -321,11 +321,19 @@ jobs:
           GO_BARE="${GO_VERSION#go}"
           echo "go_bare=${GO_BARE}" >> "$GITHUB_OUTPUT"
 
+      # Recorded on the image so a later run can tell whether the inputs changed
+      # without rebuilding. Same script the drift check reads back.
+      - name: Build-input fingerprint
+        id: fingerprint
+        run: echo "value=$(bash scripts/build-fingerprint.sh tools)" >> "$GITHUB_OUTPUT"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools
+          labels: |
+            io.gythialy.build-fingerprint=${{ steps.fingerprint.outputs.value }}
           tags: |
             type=raw,value=v${{ steps.tools.outputs.go_bare }}-${{ needs.load-versions.outputs.revision }}-${{ matrix.codename }}
 
@@ -472,11 +480,17 @@ jobs:
       # resolved to trixie in the same release, and 1.26-zig had flipped from
       # trixie to bookworm since v1.26.8-0 (#482). Trixie owns them now; the
       # `{major}-{codename}` float keeps the other leg addressable by name.
+      - name: Build-input fingerprint
+        id: fingerprint
+        run: echo "value=$(bash scripts/build-fingerprint.sh '${{ matrix.gover }}' '${{ matrix.builder }}')" >> "$GITHUB_OUTPUT"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/${{ steps.dockerfile.outputs.image }}
+          labels: |
+            io.gythialy.build-fingerprint=${{ steps.fingerprint.outputs.value }}
           tags: |
             # `matrix.builder == 'zig'` is not cosmetic: on the osxcross leg
             # `steps.dockerfile.outputs.image` is golang-cross-builder, so
