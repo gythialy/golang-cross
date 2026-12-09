@@ -355,6 +355,13 @@ jobs:
     # Only the osxcross main image builds here (zig is self-contained and
     # already published by builder.yml); skip when this release has none.
     if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.matrix_osxcross != '[]'
+    # The same per-ref publishing lock builder.yml takes. A workflow-level group
+    # would not do: builder.yml's own dispatch path is a different workflow, so
+    # only a group both sides spell identically keeps them from pushing the same
+    # tags at once.
+    concurrency:
+      group: golang-cross-publish-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       matrix:
         include: ${{ fromJson(needs.resolve.outputs.matrix_osxcross) }}
