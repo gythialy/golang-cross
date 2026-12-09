@@ -287,12 +287,14 @@ jobs:
     # Only the osxcross main image builds here (zig is self-contained and
     # already published by builder.yml); skip when this release has none.
     if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.matrix_osxcross != '[]'
-    # The same per-ref publishing lock builder.yml takes. A workflow-level group
-    # would not do: builder.yml's own dispatch path is a different workflow, so
-    # only a group both sides spell identically keeps them from pushing the same
-    # tags at once.
+    # Per-tag publishing lock, keyed on the main-image tag this leg pushes
+    # (major x codename), matching builder.yml's split: two runs for the same
+    # tag still serialize, independent legs build in parallel. A workflow-level
+    # group would not do for the cross-workflow half — builder.yml's own
+    # dispatch path is a different workflow — but no other workflow pushes the
+    # main image, so the per-leg group is the whole exclusion needed.
     concurrency:
-      group: golang-cross-publish-${{ github.ref }}
+      group: golang-cross-publish-main-${{ github.ref }}-${{ matrix.major }}-${{ matrix.codename }}
       cancel-in-progress: false
     strategy:
       matrix:
@@ -390,13 +392,15 @@ jobs:
             BUILDER_TAG=${{ steps.params.outputs.builder_tag }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Own scope, and reuse the osxcross registry cache builder.yml
-          # maintains — this job builds Dockerfile FROM that builder, so its
-          # layers are exactly what that cache holds.
+          # Registry cache, shared with builder.yml's osxcross legs: this job
+          # builds Dockerfile FROM that builder, so its layers are exactly
+          # what that cache holds. Written back under a main-specific ref so
+          # the two writers never overwrite each other's cache object.
           cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-main-${{ matrix.codename }}
             type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-osxcross-${{ matrix.codename }}
             type=gha,scope=release
-          cache-to: type=gha,mode=max,scope=release
+          cache-to: type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-main-${{ matrix.codename }},mode=max
 
       - name: Sign the images
         run: |
