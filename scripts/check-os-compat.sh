@@ -17,6 +17,9 @@ set -euo pipefail
 REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "${REPO_ROOT}"
 
+# shellcheck source=scripts/lib/dockerhub.sh
+. "${REPO_ROOT}/scripts/lib/dockerhub.sh"
+
 VERBOSE=false
 [[ "${1:-}" == "--verbose" ]] && VERBOSE=true
 
@@ -69,9 +72,26 @@ TAGS=$(jq -r '
   $v.codenames[] | "\($bare)-\(.)"
 ' "${VERSIONS_JSON}")
 
+# Same probe check-update.sh gates a bump on, so the two can never disagree
+# about whether a base image exists.
 for tag in ${TAGS}; do
-  check_http "golang:${tag}" \
-    "https://hub.docker.com/v2/repositories/library/golang/tags/${tag}" || true
+  rc=0
+  dockerhub_golang_image_published "${tag%-*}" "${tag##*-}" || rc=$?
+  case "${rc}" in
+  0)
+    checked=$((checked + 1))
+    ${VERBOSE} && echo "OK   golang:${tag}"
+    ;;
+  1)
+    checked=$((checked + 1))
+    echo "MISS golang:${tag}"
+    missing=$((missing + 1))
+    ;;
+  *)
+    skipped=$((skipped + 1))
+    echo "SKIP golang:${tag} (could not query the registry)"
+    ;;
+  esac
 done
 
 # --- 2. osx-sdk image tags (ghcr.io) ---
