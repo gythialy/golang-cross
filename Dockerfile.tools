@@ -1,6 +1,6 @@
 # Shared base image: golang official image + the release toolchain
 # (cosign / syft / goreleaser / ko / git-chglog / docker-cli / buildx / pack
-# / goimports / gcloud). Both the osxcross builder and the zig image build on
+# / goimports). Both the osxcross builder and the zig image build on
 # top of this, so the tools are defined and versioned in exactly ONE place.
 #
 # Multi-arch: TARGETARCH (amd64|arm64) selects the per-arch binary + checksum.
@@ -12,7 +12,6 @@
 # tag, e.g. golang:1.26.6-trixie).
 ARG GO_VERSION=1.27.5
 ARG OS_CODENAME=trixie
-ARG GCLOUD_VERSION=571.0.0
 
 # ============================================================
 # Tool versions - managed by scripts/check-update.sh
@@ -148,15 +147,8 @@ RUN GOTOOLCHAIN=auto go install golang.org/x/tools/cmd/goimports@${GOIMPORTS_VER
 	&& go clean -cache \
 	&& rm -rf "$(go env GOMODCACHE)/golang.org/toolchain"*
 
-# gcloud is copied from Google's own image instead of an apt install: pinned
-# by version, layer-shared across majors/codenames, and no apt cycle at all.
-FROM google/cloud-sdk:${GCLOUD_VERSION}-slim AS gcloud-src
-
-# Empty stage: exists only so the final image can COPY the SDK tree out of
-# Google's pinned image instead of apt-installing it per leg.
-
 # ============================================================
-# Final image: official golang + downloaded tools + gcloud + goimports
+# Final image: official golang + downloaded tools + goimports
 # ============================================================
 FROM golang:${GO_VERSION}-${OS_CODENAME}
 
@@ -172,14 +164,5 @@ COPY --from=tools-dl /usr/bin/git-chglog /usr/bin/git-chglog
 COPY --from=tools-dl /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=tools-dl /root/.docker/cli-plugins/docker-buildx /root/.docker/cli-plugins/docker-buildx
 COPY --from=tools-dl /usr/local/bin/pack /usr/local/bin/pack
-
-# cloud-sdk binaries are a self-contained tree; the apt install this replaces
-# added google-cloud-cli to /usr/lib/google-cloud-sdk, with bin/gcloud on PATH
-# via a symlink in /usr/local/bin.
-COPY --from=gcloud-src /usr/lib/google-cloud-sdk /usr/lib/google-cloud-sdk
-RUN ln -s /usr/lib/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud \
-    && ln -s /usr/lib/google-cloud-sdk/bin/gsutil /usr/local/bin/gsutil \
-    && ln -s /usr/lib/google-cloud-sdk/bin/bq /usr/local/bin/bq \
-    && gcloud version
 
 COPY --from=goimports-build /go/bin/goimports /usr/local/bin/goimports

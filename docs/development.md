@@ -11,7 +11,7 @@ tests, bumping Go and publishing a release.
 | path | what it is |
 | --- | --- |
 | `versions.json` | source of truth: supported majors, Go patch + tarball `sha256`, codenames, builders |
-| `Dockerfile.tools` | shared base per codename: Go + release tools (goreleaser, cosign, syft, gcloud, …) |
+| `Dockerfile.tools` | shared base per codename: Go + release tools (goreleaser, cosign, syft, …) |
 | `Dockerfile.zig` | the supported toolchain, FROM the tools image |
 | `Dockerfile.builder` | osxcross builder, FROM the tools image (legacy, 1.24 only) |
 | `Dockerfile` | osxcross main image, FROM the builder image |

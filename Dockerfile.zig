@@ -69,7 +69,7 @@ RUN set -eux; \
 	rm -rf /tmp/sdk-tarballs; \
 	mv /osxcross/*.sdk /osxcross/MacOSX.sdk
 
-# The release tools (cosign/syft/goreleaser/.../gcloud) come from the shared
+# The release tools (cosign/syft/goreleaser/...) come from the shared
 # golang-cross-tools base; this image only adds zig + the macOS SDK.
 FROM ghcr.io/gythialy/golang-cross-tools:v${GO_VERSION}-${REVISION:-0}-${OS_CODENAME:-trixie}
 
