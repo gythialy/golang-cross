@@ -41,6 +41,13 @@ missing key renders as an object of nulls, not as null.
    tag empty forever. `release-drift.sh` only inspects the highest revision, so it
    will not notice either.
 
+**Never identify a merged PR by `base.ref == "main"`.** In a stack every PR except
+the bottom one targets its parent branch, so that filter matches only the bottom
+and the rest are mistaken for direct pushes — which silently publishes nothing.
+Match `merge_commit_sha == <commit>` instead: it equals the squash or merge commit
+itself. That bug shipped in #523 and was caught only by the first real merge
+(#526); the unit-level check passed because it was fed hand-picked old commits.
+
 ## Lint baselines (compare counts, not "no errors")
 
 | command | baseline | where |
