@@ -94,7 +94,6 @@ jobs:
             echo "tools-only: rebuild all supported majors: ${UPDATED_MAJORS}"
             echo "publish_latest=false" >> "$GITHUB_OUTPUT"
             echo "branch_name=auto-release/tools" >> "$GITHUB_OUTPUT"
-            # latest_version: newest supported major's version (for reference)
             HIGHEST=$(jq -r '.supported[-1]' versions.json)
             LATEST_VERSION=$(jq -r --arg m "$HIGHEST" '.releases[$m].version // empty' versions.json)
             echo "latest_major=${HIGHEST}" >> "$GITHUB_OUTPUT"

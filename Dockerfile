@@ -1,4 +1,4 @@
-ARG OS_CODENAME=bookworm
+ARG OS_CODENAME=trixie
 ARG BUILDER_TAG=v1.24.13-0
 
 FROM ghcr.io/gythialy/golang-cross-builder:${BUILDER_TAG}-${OS_CODENAME:-trixie}

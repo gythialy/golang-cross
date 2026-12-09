@@ -16,9 +16,14 @@ on:
   workflow_dispatch:
     inputs:
       versions:
-        description: 'Comma-separated majors to release, e.g. 1.24,1.25. Empty = read Pending releases from the latest merged auto-release PR.'
+        description: 'Comma-separated majors to release, e.g. 1.24,1.25. Empty = the major named by the tag.'
         required: false
         type: string
+      force:
+        description: 'Rebuild even when every expected image already exists (orphans the current digests).'
+        required: false
+        type: boolean
+        default: false
   release:
     types:
       - created
@@ -47,7 +52,6 @@ jobs:
 
     permissions:
       contents: read
-      pull-requests: read  # read: gh pr list/view, to scrape the Pending releases list
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,6 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
           INPUT_VERSIONS: ${{ inputs.versions }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
@@ -124,40 +129,11 @@ jobs:
           REVISION="${TAG##*-}"             # N
           TAG_MAJOR="${TAG_VERSION%.*}"     # X.Y
 
-          # A release event names one version. So does any ref carrying a
-          # non-zero build revision -- N is meaningless for majors the ref says
-          # nothing about -- so resolve it here rather than reading the Pending
-          # list and then bouncing the dispatcher for asking the wrong thing.
-          if [ -z "$VERSIONS" ] && { [ "$EVENT_NAME" = "release" ] || [ "$REVISION" != "0" ]; }; then
+          # The ref is always a tag here (guard above), and a tag names exactly
+          # one major.
+          if [ -z "$VERSIONS" ]; then
             echo "Release ref: ${GITHUB_REF_NAME} (major.minor: ${TAG_MAJOR}, revision: ${REVISION})"
             VERSIONS="$TAG_MAJOR"
-          fi
-
-          if [ -z "$VERSIONS" ]; then
-            echo "Reading Pending releases from latest merged auto-release PR..."
-            PR=$(gh pr list --state merged --author github-actions[bot] --json number,mergedAt \
-                 --jq 'sort_by(.mergedAt) | last | .number')
-            if [ -n "$PR" ]; then
-              echo "PR #${PR}"
-              # Collect the majors listed under the "Pending releases" heading.
-              # The old sed range (/## Pending releases/,/^## /) never matched
-              # the "### How to release" heading that follows, so it ran to
-              # end-of-body and scraped every later list item as a pending
-              # major. Terminating on a looser /^#/ instead would break the
-              # other way: any hash at column 0 -- a fenced shell comment, a
-              # "#hashtag" -- would truncate the list early and silently
-              # release fewer majors than the PR asked for.
-              #
-              # So: skip fenced blocks entirely, treat any heading level as a
-              # section boundary, and stay "inside" only while the current
-              # heading is Pending releases.
-              VERSIONS=$(gh pr view "$PR" --json body --jq '.body' | awk '
-                /^```/                     { fence = !fence; next }
-                fence                      { next }
-                /^#+ /                     { inside = ($0 ~ /^#+[[:space:]]+Pending releases[[:space:]]*$/); next }
-                inside && /^[[:space:]]*-/ { if ($2 != "") print $2 }
-              ' | paste -sd, -)
-            fi
           fi
 
           # Tolerate whitespace in the dispatch input ("1.24, 1.25"): the
@@ -165,16 +141,9 @@ jobs:
           # valid major silently unmatched.
           VERSIONS="${VERSIONS// /}"
 
-          echo "Versions to release: ${VERSIONS:-<none>}"
-          if [ -z "$VERSIONS" ]; then
-            echo "No versions to release (no input, no release tag, no Pending releases found)"
-            exit 1
-          fi
+          echo "Versions to release: ${VERSIONS}"
 
-          # Everything below runs on the normalized, resolved list -- these
-          # guards used to sit above the Pending-releases read and the
-          # whitespace strip, so they judged a value that was often empty or
-          # space-padded and refused runs that were in fact well formed.
+          # These guards run on the normalized list, not on the raw input.
 
           # The images this run publishes are signed @refs/tags/vX.Y.Z-N, so the
           # version the ref names has to be one of the versions actually built.
@@ -255,15 +224,12 @@ jobs:
           echo "versions=${VERSIONS}" >> "$GITHUB_OUTPUT"
           echo "latest_major=$(jq -r '.supported[-1]' versions.json)" >> "$GITHUB_OUTPUT"
 
-          # Re-running a release that already published everything would rebuild
-          # it, and since the build is not reproducible the new digest replaces
-          # the tag and strands the old one — the same orphan-with-a-stale-
-          # signature problem, just from a re-run instead of a second tag. Skip
-          # only when every expected final tag already exists in ghcr (a partial
-          # release still reruns everything); explicit dispatch always rebuilds,
-          # which is the escape hatch for forcing a fresh digest. A failed tag
-          # listing aborts instead of falling back to a blind full rebuild.
-          if [ "$EVENT_NAME" = "release" ]; then
+          # The build is not reproducible, so re-running a complete release
+          # replaces every digest and orphans the previous ones. Skip only when
+          # the full expected set exists; a partial release still reruns
+          # everything. force=true is the escape hatch for a deliberate rebuild,
+          # and an unreadable registry aborts rather than rebuilding blindly.
+          if [ "${FORCE}" != "true" ]; then
             chmod +x scripts/registry-tags.sh
             fetch_tags() {
               local out
@@ -355,6 +321,13 @@ jobs:
     # Only the osxcross main image builds here (zig is self-contained and
     # already published by builder.yml); skip when this release has none.
     if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.matrix_osxcross != '[]'
+    # The same per-ref publishing lock builder.yml takes. A workflow-level group
+    # would not do: builder.yml's own dispatch path is a different workflow, so
+    # only a group both sides spell identically keeps them from pushing the same
+    # tags at once.
+    concurrency:
+      group: golang-cross-publish-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       matrix:
         include: ${{ fromJson(needs.resolve.outputs.matrix_osxcross) }}
@@ -445,8 +418,13 @@ jobs:
             BUILDER_TAG=${{ steps.params.outputs.builder_tag }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Own scope, and reuse the osxcross registry cache builder.yml
+          # maintains — this job builds Dockerfile FROM that builder, so its
+          # layers are exactly what that cache holds.
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-osxcross-${{ matrix.codename }}
+            type=gha,scope=release
+          cache-to: type=gha,mode=max,scope=release
 
       - name: Sign the images
         run: |
