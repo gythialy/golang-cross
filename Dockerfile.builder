@@ -135,7 +135,7 @@ RUN \
 # ============================================================
 # Stage 2: runtime image (only what end users need at build time)
 # ============================================================
-# Based on the shared tools image (golang + cosign/syft/goreleaser/.../gcloud),
+# Based on the shared tools image (golang + cosign/syft/goreleaser/...),
 # so the release toolchain is defined in one place (Dockerfile.tools).
 FROM ghcr.io/gythialy/golang-cross-tools:v${GO_VERSION:-1.24.13}-${REVISION:-0}-${OS_CODENAME:-trixie}
 

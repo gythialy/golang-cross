@@ -4,7 +4,7 @@ Docker container to do cross compilation (Linux, windows, macOS, ARM, ARM64) of 
 
 The supported toolchain is **zig**: one self-contained image per Go major that
 cross-compiles cgo for linux/darwin/windows and ships the release tools
-(goreleaser, cosign, syft, gcloud, …). Go 1.24 additionally still carries the
+(goreleaser, cosign, syft, …). Go 1.24 additionally still carries the
 older **osxcross** toolchain — it is frozen at that major and being retired, so
 its images and migration guide live in
 **[docs/osxcross.md](docs/osxcross.md)**.
@@ -122,7 +122,7 @@ export PRIVATE_KEY=$(cat ~/private_key.gpg | base64)
 Both stages come from the same manifests CI uses:
 
 ```sh
-# 1. shared tools base (golang + cosign/syft/goreleaser/…/gcloud)
+# 1. shared tools base (golang + cosign/syft/goreleaser/…)
 docker build --platform linux/amd64 -f Dockerfile.tools \
   --build-arg GO_VERSION=1.27.2 --build-arg OS_CODENAME=trixie \
   -t ghcr.io/gythialy/golang-cross-tools:v1.27.2-0-trixie .

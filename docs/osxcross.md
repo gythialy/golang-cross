@@ -15,7 +15,7 @@
   the zig toolchain tracks every supported major.
 - The zig image is self-contained (no separate builder image), smaller, and
   builds natively on arm64.
-- Both toolchains ship the same release tools (goreleaser, cosign, syft, gcloud,
+- Both toolchains ship the same release tools (goreleaser, cosign, syft,
   …), so migrating is a tag change plus a `CC`/`CXX` change — not a rework.
 
 ## Images

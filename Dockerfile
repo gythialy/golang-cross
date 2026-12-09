@@ -9,6 +9,6 @@ LABEL org.opencontainers.image.source=https://github.com/gythialy/golang-cross
 COPY entrypoint.sh /
 
 # The builder image already ships the cross toolchain (osxcross) AND the
-# release tools (cosign/syft/goreleaser/.../gcloud) via the shared
+# release tools (cosign/syft/goreleaser/...) via the shared
 # golang-cross-tools base, so the main image only adds the entrypoint.
 ENTRYPOINT ["bash", "/entrypoint.sh"]
