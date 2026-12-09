@@ -228,8 +228,8 @@ bash scripts/release-drift.sh --markdown   # 0 ok, 1 drift, 2 registry unreadabl
 
 ## Validating a change
 
-The repository has no PR build other than `welcome`, so run these locally before
-pushing:
+The only PR-stage build is `builder.yml`'s smoke test, so run these locally
+before pushing:
 
 ```sh
 jq empty versions.json
@@ -237,13 +237,16 @@ bash -n scripts/*.sh scripts/lib/*.sh
 # -x: check-update.sh and check-os-compat.sh source scripts/lib/dockerhub.sh,
 # and without it shellcheck cannot see the functions they call.
 shellcheck -x scripts/*.sh scripts/lib/*.sh
-for f in .github/workflows/*.y*ml; do ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$f"; done
+actionlint                              # also parses every workflow as a side effect
+python3 -c 'import yaml,glob;[yaml.safe_load(open(f)) for f in glob.glob(".github/workflows/*.y*ml")]'
 ```
 
-`actionlint` is worth running on workflow changes; the repo currently reports 10
-pre-existing shellcheck *style/info* findings (grouped redirects, backticks in
-single-quoted markdown) and no errors. For a change to an image or a Dockerfile,
-the real check is a local build plus a smoke test (§ above).
+`actionlint` is worth running on workflow changes. The current baseline is 13
+findings across the workflows and, under `shellcheck -x`, 1 error + 4 warnings +
+7 notes in `scripts/` — all pre-existing and all in `scripts/llvm.sh` and
+`scripts/release.sh`, so a change that adds one is a regression, not noise.
+For a change to an image or a Dockerfile, the real check is a local build plus a
+smoke test (§ above).
 
 ## Documentation map
 

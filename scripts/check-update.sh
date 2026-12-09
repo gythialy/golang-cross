@@ -14,11 +14,7 @@ VERSIONS_ENV=${TMP_DIR}/versions.env
 : >"${VERSIONS_ENV}"
 
 is_darwin() {
-  case "$(uname -s)" in
-  *darwin*) true ;;
-  *Darwin*) true ;;
-  *) false ;;
-  esac
+  [[ "$(uname -s)" == Darwin ]]
 }
 
 sed_inplace() {
@@ -33,7 +29,8 @@ write_version() {
   echo "${1}=${2}" >>"${VERSIONS_ENV}"
 }
 
-# keep versions.json in sync after updating the main Dockerfile's golang ARG
+# Write one major's version + sha into versions.json, creating the entry (with
+# the defaults the build matrix expects) when the major is new.
 sync_versions_json() {
   local major_minor=$1
   local new_version=$2
@@ -104,7 +101,7 @@ first_unpublished_golang_image() {
 
 # check every supported go major.minor from versions.json for the latest
 # stable patch + sha256, and sync any changes back into versions.json.
-# The main Dockerfile tracks the newest supported major.
+# $DOCKERFILE (Dockerfile.tools by default) tracks the newest supported major.
 update_golang() {
   local golang_version_file=${TMP_DIR}/golang.json
   curl -fsSL "https://go.dev/dl/?mode=json&include=all" >"${golang_version_file}"
@@ -247,7 +244,6 @@ update_golang() {
   fi
 }
 
-# single-version fallback: check only the latest stable release
 update_golang_single() {
   local golang_version_file=$1
   local latest_go_version latest_golang_dist_sha
@@ -324,7 +320,6 @@ update_repo() {
     exit 1
   fi
 
-  # arm64 checksum: requested when a distinct arm64 flag OR asset is given
   local want_arm64=false
   [[ -n "${flag_arm64}" || "${file_arm64}" != "${file}" ]] && want_arm64=true
 
@@ -355,7 +350,6 @@ update_repo() {
   version_old=$(sed -n "s/ARG ${version}=\(.*\)/\1/p" "$DOCKERFILE")
   hash_old=$(sed -n "s/ARG ${hash}=\(.*\)/\1/p" "$DOCKERFILE")
 
-  # no new version, keep Dockerfile untouched
   if [[ "${latest_version}" == "${version_old}" && "${checksum}" == "${hash_old}" ]] \
     && { [[ "${want_arm64}" == "false" ]] || [[ "${checksum_arm64}" == "${hash_arm64_old}" ]]; }; then
     echo "${repo} is up to date: ${latest_version}"
@@ -385,7 +379,6 @@ update_goimports() {
     exit 1
   fi
 
-  # no new version, keep Dockerfile untouched
   if [[ "${latest_goimports_version}" == "${goimports_version_old}" ]]; then
     echo "goimports is up to date: ${latest_goimports_version}"
   else
@@ -417,7 +410,6 @@ update_zig() {
     exit 1
   fi
 
-  # no new version, keep Dockerfile.zig untouched
   if [[ "${latest_zig_version}" == "${zig_version_old}" ]]; then
     echo "zig is up to date: ${latest_zig_version}"
   else
@@ -467,7 +459,6 @@ write_version GO_CHANGED "${GO_CHANGED}"
 # in it.
 VERSIONS_BLOCK=$(cat "${VERSIONS_ENV}")
 
-# clean tmp files
 rm -rf ${TMP_DIR}
 popd >/dev/null || exit
 
