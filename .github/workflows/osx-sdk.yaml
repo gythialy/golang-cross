@@ -2,8 +2,7 @@ name: Pack OSX SDK
 
 on:
   schedule:
-    # Monthly on the 1st at 03:00 UTC. The macOS SDK only changes when a new
-    # Xcode ships, so a monthly rebuild is enough to track Apple releases.
+    # Monthly: the macOS SDK only changes when a new Xcode ships.
     - cron: '0 3 1 * *'
   workflow_dispatch:
     inputs:
@@ -26,16 +25,12 @@ concurrency:
 permissions: {}
 
 jobs:
-  # Stage 1 — on macOS runners, package the SDK from that runner's Xcode into
-  # a MacOSX*.sdk.tar.xz and hand it to stage 2 via an artifact. No Docker
-  # here: the arm64 macos-14/macos-15 runners are VMs without nested
-  # virtualization, where Lima/QEMU cannot start a Docker VM (HV_UNSUPPORTED),
-  # so the Docker build happens in stage 2 on a normal Linux runner.
+  # Stage 1 packages the SDK from the macOS runner's Xcode into an artifact;
+  # Docker runs in stage 2 because macos-14/15 VMs have no nested virtualization.
   build-sdk:
     strategy:
       matrix:
-        # Runner labels to build. Change the default here or override at
-        # workflow_dispatch time via the os_versions input.
+        # Override at dispatch time via os_versions.
         os: ${{ fromJson(inputs.os_versions || '["macos-13"]') }}
 
     runs-on: ${{ matrix.os }}
@@ -51,17 +46,14 @@ jobs:
           repository: "tpoechtrager/osxcross"
           ref: "27d21e4977c9751d01199c7a226a6faf494c3dd9"
           path: "osxcross"
-          # This checks out a third-party repo whose script we then execute;
-          # never leave our token in its .git/config.
+          # Third-party repo whose script we execute; never leave our token in its .git/config.
           persist-credentials: false
 
       - name: Build OSX SDK
         shell: bash
         run: |
-          # Build the macOS SDK tar package with osxcross's script (per
-          # README.SDK.md): it packages each SDK found in the runner's Xcode
-          # as MacOSX<version>.sdk.tar.xz. Each image tag carries exactly one
-          # SDK (macos-13 -> MacOSX14 SDK, matching the Dockerfile default).
+          # osxcross's gen_sdk_package.sh packages each SDK in the runner's Xcode
+          # as MacOSX<version>.sdk.tar.xz; each image tag carries exactly one SDK.
           ./osxcross/tools/gen_sdk_package.sh
           find . -type f -name "*.tar.xz" -print0 | xargs shasum -a 256 | tee sha256sum.txt
           sdk_file=$(find . -name "MacOSX*.sdk.tar.xz" | head -n 1)
@@ -73,9 +65,7 @@ jobs:
         env:
           OS_LABEL: ${{ matrix.os }}
         run: |
-          # Strip the optional -large suffix from the runner label for the
-          # image tag (macos-13-large -> macos-13). GitHub Actions expressions
-          # have no replace() function, so do it in shell.
+          # Strip -large for the image tag; Actions expressions have no replace().
           tag="${OS_LABEL%-large}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
@@ -87,9 +77,7 @@ jobs:
             MacOSX*.sdk.tar.xz
             sha256sum.txt
 
-  # Stage 2 — on a Linux runner, build the scratch image containing that
-  # runner's SDK tarball and push it. Docker is native here, so macos-14/15
-  # (arm64 VM runners) are supported without needing a Docker VM on macOS.
+  # Stage 2 builds the scratch image on a Linux runner, where Docker is native.
   push-image:
     needs: [build-sdk]
     strategy:
@@ -140,9 +128,8 @@ jobs:
         run: |
           sdk_file=$(find sdk -name "MacOSX*.sdk.tar.xz" | head -n 1)
           sdk_file="${sdk_file#sdk/}"
-          # Dockerfile.osx_sdk is FROM scratch and COPYs this path: an empty
-          # value collapses the source to "./" and silently copies the whole
-          # build context into the image instead of failing.
+          # Dockerfile.osx_sdk is FROM scratch and COPYs this path: an empty value
+          # collapses to "./" and silently copies the whole context.
           if [ -z "${sdk_file}" ]; then
             echo "no MacOSX*.sdk.tar.xz in sdk/; the SDK build produced nothing" >&2
             exit 1

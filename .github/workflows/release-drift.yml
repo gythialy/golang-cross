@@ -1,40 +1,23 @@
 name: release drift check
 
-# versions.json names the Go patch every supported major builds from, but
-# nothing tied it to reality: a version can be bumped and merged while nobody
-# ever cuts the vX.Y.Z-N release that publishes it. Since #473 that release tag
-# is the only publisher, so a supported line can drift three ways — images that
-# were never built (1.24 → go1.24.13), images left behind by the retired
-# push-triggered publisher with no tag to pin them to (1.25 → go1.25.14, signed
-# @refs/heads/main), or a release that stopped half way after the tag and the zig
-# legs went out but the osxcross legs did not (#491). All stayed green (#483).
-#
-# This keeps ONE tracking issue open while a supported major is not properly
-# released, and closes it again once versions.json and reality agree. Drift
-# deliberately does not fail the job: a red scheduled run is easy to ignore, an
-# open issue is not — and failing would make "drift" and "github/ghcr is down"
-# look identical. A registry that cannot be read does fail, because that is a
-# broken check rather than a finding.
+# Keeps ONE issue open while a supported major has no images or no vX.Y.Z-N tag.
+# Drift does not fail the job; an unreadable registry does (broken check, not a finding).
 on:
   schedule:
-    # Weekly, an hour after the Monday auto-release run (06:00 UTC) opens its
-    # PR, so a bump that lands without a release is noticed the same week.
+    # Weekly, an hour after the Monday auto-release run, so a bump without a release is noticed.
     - cron: '0 7 * * 1'
   push:
     branches: [main]
     paths:
-      - versions.json  # a bump landing on main, before anyone cuts its release
+      - versions.json  # a bump on main, before its release
   workflow_run:
-    # Re-check when a release finishes, so the issue closes as soon as the
-    # images exist instead of waiting for the next scheduled run. Nothing from
-    # the triggering run is checked out or executed — the default branch is,
-    # and this job only reads versions.json and edits one issue.
+    # Re-check when a release finishes so the issue closes as soon as the images
+    # exist. Nothing from the triggering run is checked out or executed.
     workflows: ['release golang-cross']
     types: [completed]
   workflow_dispatch:
 
-# Only the newest result matters, and two concurrent runs would race the same
-# issue body.
+# Only the newest result matters; two runs would race the same issue body.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: true
@@ -46,20 +29,19 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: read  # read: actions/checkout, for versions.json and scripts/
-      issues: write   # write: opens, edits and closes the single tracking issue
+      contents: read
+      issues: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-tags: true  # read: the release-tag half of the check (local fallback)
+          fetch-tags: true  # the release-tag half of the check
 
       - name: Compare versions.json with the registry
         id: drift
         run: |
-          # 0 = clean, 1 = drift, 2 = the registry could not be read. The table
-          # is written either way so the issue body can reuse it verbatim.
+          # 0 = clean, 1 = drift, 2 = registry unreadable; the table is written either way.
           rc=0
           bash scripts/release-drift.sh --markdown >drift.md || rc=$?
           case "${rc}" in
@@ -72,14 +54,12 @@ jobs:
           esac
           echo "drift=${drift}" >>"$GITHUB_OUTPUT"
           cat drift.md
-          # The issue body renders copy-pasteable publish commands from the JSON
-          # form. Only needed when there is something to publish, so a clean run
-          # still reads the registry once.
+          # The issue body renders publish commands from the JSON form; only when
+          # there is something to publish.
           if [ "${drift}" = true ]; then
             json_rc=0
             bash scripts/release-drift.sh --json >drift.json || json_rc=$?
-            # rc=1 is the drift this run already recorded; anything else means
-            # the registry or the tag list could not be read.
+            # rc=1 is the drift already recorded; anything else is an unreadable registry.
             if [ "${json_rc}" != 1 ]; then
               echo "release-drift.sh --json could not read the registry (rc=${json_rc})" >&2
               exit 2
@@ -93,18 +73,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           TITLE='Release drift: a supported Go version is not properly released'
-          export TITLE  # read by jq as env.TITLE; keeps $ out of a single-quoted filter
-          # Pin every publish command to the commit this check just read: a
-          # later push to main must not place the release tag on a manifest that
-          # pins a different Go patch (release-golang-cross.yml fails such a run
-          # rather than publish mislabelled images, so the command has to carry
-          # the right commit to be useful).
+          export TITLE  # read by jq as env.TITLE
+          # Pin every publish command to the commit this check read: a later push
+          # must not place the tag on a manifest pinning a different Go patch.
           sha=$(git rev-parse HEAD)
-          # One command per unpublished major. `incomplete` already has its
-          # release tag and only needs the publish run re-dispatched against
-          # it; `missing` and `unreleased` have no tag yet, so they get a
-          # revision-0 release. The version substring drops the "go" prefix that
-          # versions.json uses.
+          # One command per unpublished major: incomplete has a tag to re-dispatch,
+          # missing/unreleased need a revision-0 release.
           commands=$(jq -r --arg sha "${sha}" '
             .majors[]
             | select(.status != "published" and .version != "")
@@ -114,9 +88,8 @@ jobs:
               else
                 "gh release create v\($bare)-0 --target \($sha) --title v\($bare)-0 --generate-notes"
               end' drift.json)
-          # The same releases through the repository helper, which also derives
-          # the notes and the --latest flag. It refuses an existing tag, so only
-          # the lines with no tag yet can use it.
+          # The same releases through the helper, which derives the notes and
+          # --latest; it refuses an existing tag, so only missing/unreleased can use it.
           script_versions=$(jq -r '[.majors[] | select(.status == "missing" or .status == "unreleased") | .version[2:]] | join(" ")' drift.json)
           {
             echo "A major in \`versions.json\`'s \`supported\` list is not properly released: the registry has no image for the Go patch it pins, or the images exist without a \`vX.Y.Z-N\` release tag to pin them to. Fix it by publishing, or by taking the major out of \`supported\`; leaving it listed is the state #483 opened this for."
@@ -144,8 +117,7 @@ jobs:
             echo "Each release starts \`release-golang-cross.yml\`. This issue closes itself once every supported major is properly released — a publish that stops half way keeps it open and shows up as \`incomplete\` above."
             echo "Checked \`versions.json\` at $(git rev-parse --short HEAD) by [\`release-drift.yml\`](${RUN_URL})."
           } >body.md
-          # List rather than search: the issues endpoint has no indexing lag, so
-          # the issue created a minute ago is already visible to the next run.
+          # List rather than search: the issues endpoint has no indexing lag.
           number=$(gh issue list --state open --limit 100 --json number,title \
             --jq '[.[] | select(.title == env.TITLE) | .number] | first // empty')
           if [ -n "${number}" ]; then
@@ -161,7 +133,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TITLE='Release drift: a supported Go version is not properly released'
-          export TITLE  # read by jq as env.TITLE; keeps $ out of a single-quoted filter
+          export TITLE  # read by jq as env.TITLE
           number=$(gh issue list --state open --limit 100 --json number,title \
             --jq '[.[] | select(.title == env.TITLE) | .number] | first // empty')
           if [ -z "${number}" ]; then
