@@ -368,11 +368,17 @@ jobs:
           # Only the osxcross main image builds here, so the Dockerfile is fixed.
           echo "dockerfile=Dockerfile" >> "$GITHUB_OUTPUT"
 
+      - name: Build-input fingerprint
+        id: fingerprint
+        run: echo "value=$(bash scripts/build-fingerprint.sh '${{ matrix.major }}' main)" >> "$GITHUB_OUTPUT"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross
+          labels: |
+            io.gythialy.build-fingerprint=${{ steps.fingerprint.outputs.value }}
           # Codename-less `{major}` alias: trixie owns it, for the same reason as
           # in builder.yml — emitted by both codename legs it was a last-writer-
           # wins race (#482). The `{major}-{codename}` float keeps the other leg
