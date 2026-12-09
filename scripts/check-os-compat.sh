@@ -119,6 +119,18 @@ fi
 # OSX_CROSS_COMMIT must resolve upstream; GitHub API returns 200 for a valid commit
 echo "== osxcross commit =="
 OSX_CROSS_COMMIT=$(grep '^ARG OSX_CROSS_COMMIT=' Dockerfile.builder 2>/dev/null | sed 's/ARG OSX_CROSS_COMMIT=//' || true)
+
+# The value that actually builds is builder.yml's build-arg, not this ARG
+# default — a bump applied to only one of the two would leave this check
+# validating a commit nothing uses. Compare them and fail on disagreement
+# instead of silently checking the wrong copy.
+WF_CROSS=$(grep -E '^[[:space:]]+OSX_CROSS_COMMIT=' .github/workflows/builder.yml 2>/dev/null |
+  sed 's/.*OSX_CROSS_COMMIT=//' | tr -d ' ' | head -1 || true)
+if [[ -n "${OSX_CROSS_COMMIT}" && -n "${WF_CROSS}" && "${OSX_CROSS_COMMIT}" != "${WF_CROSS}" ]]; then
+  checked=$((checked + 1))
+  echo "MISS osxcross commit pin disagrees: Dockerfile.builder=${OSX_CROSS_COMMIT} builder.yml=${WF_CROSS}"
+  missing=$((missing + 1))
+fi
 if [[ -n "${OSX_CROSS_COMMIT}" ]]; then
   # GITHUB_TOKEN raises the unauthenticated 60/hour limit; without it the
   # request is likely to 403 on a shared runner and land in SKIP.
