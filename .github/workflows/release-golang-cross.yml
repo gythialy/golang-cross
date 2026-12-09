@@ -230,55 +230,21 @@ jobs:
           # everything. force=true is the escape hatch for a deliberate rebuild,
           # and an unreadable registry aborts rather than rebuilding blindly.
           if [ "${FORCE}" != "true" ]; then
-            chmod +x scripts/registry-tags.sh
-            fetch_tags() {
-              local out
-              out=$(bash scripts/registry-tags.sh "$REPO_OWNER" "$1") || {
-                echo "ghcr tag listing failed for $1; refusing to decide blindly" >&2
+            MISSING=""
+            for m in $(echo "${VERSIONS}" | tr ',' ' '); do
+              out=$(bash scripts/missing-images.sh "${REPO_OWNER}" "$m" "${REVISION}") || {
+                echo "ghcr tag listing failed for ${m}; refusing to decide blindly" >&2
                 exit 1
               }
-              printf '%s\n' "$out" | sort -u
-            }
-            TOOLS_TAGS=$(fetch_tags golang-cross-tools)
-            MAIN_TAGS=$(fetch_tags golang-cross)
-            BUILDER_TAGS=$(fetch_tags golang-cross-builder)
-            # REVISION is read inside the pipeline's subshell below.
-            export REVISION
-            MISSING=$(echo "$MATRIX" | jq -r '.[] | [.major, .version, .codename, .builder] | @tsv' |
-              while read -r major version codename builder; do
-                vb="${version#go}"
-                if [ "$builder" = "zig" ]; then
-                  # zig is self-contained: builder.yml publishes the final image.
-                  want="v${vb}-${REVISION}-${codename}-zig"
-                  grep -Fxq -- "$want" <<<"$MAIN_TAGS" || echo "${major}: golang-cross:${want}"
-                  # The trixie zig build also owns the codename-less vX.Y.Z-N
-                  # alias. It has to be checked separately or "skip" would not
-                  # mean what it says: if the alias alone went missing (partial
-                  # push, or someone deleting a tag) the codename tag above
-                  # would still be present and the re-run would skip forever,
-                  # never restoring it.
-                  if [ "$codename" = "trixie" ]; then
-                    grep -Fxq -- "v${vb}-${REVISION}" <<<"$MAIN_TAGS" || echo "${major}: golang-cross:v${vb}-${REVISION}"
-                  fi
-                else
-                  # osxcross needs BOTH the builder base (builder.yml) and the
-                  # main image the release job builds FROM it. Checking only the
-                  # base would let a run where the main image failed count as
-                  # complete and skip forever.
-                  want="v${vb}-${REVISION}-${codename}"
-                  grep -Fxq -- "$want" <<<"$BUILDER_TAGS" || echo "${major}: golang-cross-builder:${want}"
-                  grep -Fxq -- "$want" <<<"$MAIN_TAGS" || echo "${major}: golang-cross:${want}"
-                fi
-                tools="v${vb}-${REVISION}-${codename}"
-                grep -Fxq -- "$tools" <<<"$TOOLS_TAGS" || echo "${major}: golang-cross-tools:${tools}"
-              done)
-            if [ -z "$MISSING" ]; then
+              [ -n "$out" ] && MISSING="${MISSING}${out}"$'\n'
+            done
+            if [ -z "${MISSING//$'\n'/}" ]; then
               echo "All requested images already published; nothing to rebuild"
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "Missing images, rebuilding:"
-            echo "$MISSING"
+            printf '%s' "$MISSING"
           fi
 
           # Written exactly once, and only here: the skip=true paths above all

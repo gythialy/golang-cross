@@ -1,0 +1,181 @@
+name: Publish on merge
+
+# Merging to main decides what to publish: which majors drifted from the
+# registry, at which build revision, and therefore which tag gets cut. The tag
+# is created here with GITHUB_TOKEN, which cannot trigger `release: created`
+# (workflow_dispatch is the documented exception), so this dispatches
+# release-golang-cross.yml against the tag explicitly.
+#
+# Publishing stays tag-driven on purpose: the signature then pins a commit
+# (`<workflow>@refs/tags/vX.Y.Z-N`), which is what downstreams already verify.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      majors:
+        description: 'Space-separated majors to publish even without drift, e.g. "1.27". Empty = drift only.'
+        required: false
+        type: string
+
+concurrency:
+  group: publish-on-merge
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+      packages: write
+
+    outputs:
+      plan: ${{ steps.decide.outputs.plan }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Resolve the merged PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          # By commit, not "latest merged": concurrent merges would race.
+          number=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+          echo "number=${number}" >> "$GITHUB_OUTPUT"
+
+          labels=""
+          if [ -n "${number}" ]; then
+            labels=$(gh pr view "${number}" --json labels --jq '[.labels[].name] | join(",")')
+          fi
+          echo "labels=${labels}" >> "$GITHUB_OUTPUT"
+          echo "PR #${number:-<none>} labels: ${labels:-<none>}"
+
+      - name: Decide
+        id: decide
+        env:
+          LABELS: ${{ steps.pr.outputs.labels }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          INPUT_MAJORS: ${{ inputs.majors }}
+        run: |
+          # A direct push has no PR to classify, so it never publishes.
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "Direct push to main; nothing to publish."
+            echo "plan=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case ",${LABELS}," in
+          *,skip-release,*) echo "skip-release: nothing to publish." ; echo "plan=[]" >> "$GITHUB_OUTPUT" ; exit 0 ;;
+          esac
+
+          drifted=$(bash scripts/needs-release.sh "${GITHUB_REPOSITORY_OWNER}")
+
+          if [ -n "${INPUT_MAJORS}" ]; then
+            # An explicit list is the escape hatch for a rebuild nobody's
+            # fingerprint asked for; it still refuses majors that are unknown.
+            majors=""
+            for m in ${INPUT_MAJORS}; do
+              jq -e --arg m "$m" '.releases[$m]' versions.json >/dev/null ||
+                { echo "unknown major: $m" >&2; exit 1; }
+              majors="${majors} $m"
+            done
+          else
+            majors=$(printf '%s\n' "${drifted}" | awk 'NF {print $1}' | tr '\n' ' ')
+          fi
+
+          if [ -z "${majors// /}" ]; then
+            echo "Nothing drifted from the registry; nothing to publish."
+            echo "plan=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          plan="["
+          for m in ${majors}; do
+            version=$(jq -r --arg m "$m" '.releases[$m].version' versions.json)
+            bare=${version#go}
+            # 1 + max over existing revisions; vX.Y.Z-N aliases are the record,
+            # so a partially published N is detected rather than skipped past.
+            highest=$(git tag -l "v${bare}-*" |
+              sed -nE "s/^v${bare}-([0-9]+)$/\1/p" | sort -n | tail -1 || true)
+            revision=$(( ${highest:--1} + 1 ))
+
+            # A tag whose image set is incomplete is a half-finished publish:
+            # resume that revision instead of cutting a new one and stranding it.
+            for n in $(git tag -l "v${bare}-*" |
+              sed -nE "s/^v${bare}-([0-9]+)$/\1/p" | sort -rn); do
+              missing=$(bash scripts/missing-images.sh \
+                "${GITHUB_REPOSITORY_OWNER}" "$m" "$n" | tail -n +2 || true)
+              [ -n "${missing}" ] || continue
+              echo "revision ${n} of ${bare} is incomplete, resuming it:" >&2
+              printf '%s\n' "${missing}" >&2
+              revision=$n
+              break
+            done
+
+            plan="${plan}{\"major\":\"${m}\",\"version\":\"${version}\",\"revision\":${revision}},"
+          done
+          plan="${plan%,}]"
+          echo "plan=${plan}" >> "$GITHUB_OUTPUT"
+          echo "Plan: ${plan}"
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.plan != '[]'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write    # create the release and its tag
+      actions: write     # dispatch release-golang-cross.yml
+      packages: write    # builder.yml publishes from here
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.plan) }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Cut the release and dispatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAJOR: ${{ matrix.major }}
+          VERSION: ${{ matrix.version }}
+          REVISION: ${{ matrix.revision }}
+          SHA: ${{ github.sha }}
+        run: |
+          bare=${VERSION#go}
+          tag="v${bare}-${REVISION}"
+
+          if [ -n "$(git tag -l "$tag")" ]; then
+            echo "Tag ${tag} already exists; resuming it."
+          else
+            # --latest=false for everything but the newest major, or GitHub
+            # badges whichever release happens to be created last.
+            latest_flag="--latest=false"
+            if [ "${MAJOR}" = "$(jq -r '.supported[-1]' versions.json)" ]; then
+              latest_flag=""
+            fi
+            gh release create "$tag" --target "$SHA" --title "$tag" \
+              --generate-notes $latest_flag
+          fi
+
+          # GITHUB_TOKEN-created tags do not fire `release`, so dispatch the tag.
+          gh workflow run release-golang-cross.yml --ref "$tag" -f versions="$MAJOR"
