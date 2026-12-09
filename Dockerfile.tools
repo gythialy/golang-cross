@@ -12,15 +12,16 @@
 # tag, e.g. golang:1.26.6-trixie).
 ARG GO_VERSION=1.27.5
 ARG OS_CODENAME=trixie
-
-FROM golang:${GO_VERSION}-${OS_CODENAME}
-
-LABEL maintainer="Goren G<gythialy.koo+github@gmail.com>"
-LABEL org.opencontainers.image.source=https://github.com/gythialy/golang-cross
+ARG GCLOUD_VERSION=571.0.0
 
 # ============================================================
 # Tool versions - managed by scripts/check-update.sh
 # ============================================================
+# Tool downloads live in their own stage: layer identity then depends only on
+# the tool versions + target arch + the per-arch checksums, so a Go patch bump
+# (a different golang:* parent) reuses the whole download layer instead of
+# re-fetching ~700 MB per major x codename. Scripts parse the ARG lines below
+# with sed, so they must stay at line start, one per line.
 ARG TARGETARCH
 ARG COSIGN_VERSION=v3.1.6
 ARG COSIGN_SHA=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
@@ -47,6 +48,43 @@ ARG PACK_VERSION=v0.40.11
 ARG PACK_SHA=280a53ff6526f1aa26cc903b5c5aab515afef25e3d7abac977fe193331d3b301
 ARG PACK_SHA_ARM64=3f8ccaacd512a203849944b3591f19f3ec5994188203386cb0f7abfb5fa93c56
 ARG GOIMPORTS_VERSION=v0.53.0
+
+# The downloads need a shell, wget/curl/tar/sha256sum; a plain debian base
+# carries all of that, and its layer is a pure function of the ARGs above,
+# shared by every golang major and codename.
+FROM debian:${OS_CODENAME:-trixie}-slim AS tools-dl
+
+ARG OS_CODENAME
+ARG TARGETARCH
+ARG COSIGN_VERSION
+ARG COSIGN_SHA
+ARG COSIGN_SHA_ARM64
+ARG SYFT_VERSION
+ARG SYFT_SHA
+ARG SYFT_SHA_ARM64
+ARG GORELEASER_VERSION
+ARG GORELEASER_SHA
+ARG GORELEASER_SHA_ARM64
+ARG KO_VERSION
+ARG KO_SHA
+ARG KO_SHA_ARM64
+ARG GIT_CHGLOG_VERSION
+ARG GIT_CHGLOG_SHA
+ARG GIT_CHGLOG_SHA_ARM64
+ARG DOCKER_CLI_VERSION
+ARG DOCKER_CLI_SHA
+ARG DOCKER_CLI_SHA_ARM64
+ARG BUILDX_VERSION
+ARG BUILDX_SHA
+ARG BUILDX_SHA_ARM64
+ARG PACK_VERSION
+ARG PACK_SHA
+ARG PACK_SHA_ARM64
+ARG GOIMPORTS_VERSION
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl file wget xz-utils \
+    && rm -rf /var/lib/apt/lists/*
 
 # Download all tools in parallel (network-bound), verify checksums, then install.
 # Parallel downloads cut the wall-clock time vs the old serial wget loop.
@@ -96,18 +134,52 @@ RUN set -eux; \
     cd /; \
     cosign version && syft version && goreleaser -v && ko version && git-chglog -v && docker -v && pack version
 
-# install gcloud sdk (single apt cycle, https source, clean lists to slim the image)
-RUN apt-get update -y && apt-get install -y -q --no-install-recommends apt-transport-https ca-certificates gnupg \
-	&& curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg \
-	&& echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" | tee -a /etc/apt/sources.list.d/google-cloud-sdk.list \
-	&& apt-get update -y && apt-get install -y -q google-cloud-cli \
-	&& apt-get clean \
-	&& rm -rf /var/lib/apt/lists/*
+# goimports compiled once per arch in its own stage, so no Go patch bump
+# ever recompiles it. The compile parent is pinned to the newest major
+# (GO_VERSION tracks it by construction): GOTOOLCHAIN=auto handles an older
+# pinned Go building a goimports that needs a newer one, and the fetched
+# toolchain is dropped — it is only needed to compile, not to run.
+FROM golang:${GO_VERSION}-${OS_CODENAME} AS goimports-build
 
-# install goimports (pinned version so the layer cache hits across builds; drop the go build cache afterwards).
-# GOTOOLCHAIN=auto lets older Go (e.g. 1.24) build a goimports that requires a
-# newer Go by switching to the matching toolchain, then drop that toolchain
-# from the image (it is only needed to compile goimports, not to run it).
+ARG GOIMPORTS_VERSION
+ARG TARGETARCH
+
 RUN GOTOOLCHAIN=auto go install golang.org/x/tools/cmd/goimports@${GOIMPORTS_VERSION} \
 	&& go clean -cache \
 	&& rm -rf "$(go env GOMODCACHE)/golang.org/toolchain"*
+
+# gcloud is copied from Google's own image instead of an apt install: pinned
+# by version, layer-shared across majors/codenames, and no apt cycle at all.
+FROM google/cloud-sdk:${GCLOUD_VERSION}-slim AS gcloud-src
+
+# Empty stage: exists only so the final image can COPY the SDK tree out of
+# Google's pinned image instead of apt-installing it per leg.
+
+# ============================================================
+# Final image: official golang + downloaded tools + gcloud + goimports
+# ============================================================
+FROM golang:${GO_VERSION}-${OS_CODENAME}
+
+LABEL maintainer="Goren G<gythialy.koo+github@gmail.com>"
+LABEL org.opencontainers.image.source=https://github.com/gythialy/golang-cross
+
+# Tools installed by the download stage (binaries land in their usual paths).
+COPY --from=tools-dl /usr/local/bin/cosign /usr/local/bin/cosign
+COPY --from=tools-dl /usr/bin/syft /usr/bin/syft
+COPY --from=tools-dl /usr/bin/goreleaser /usr/bin/goreleaser
+COPY --from=tools-dl /usr/bin/ko /usr/bin/ko
+COPY --from=tools-dl /usr/bin/git-chglog /usr/bin/git-chglog
+COPY --from=tools-dl /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=tools-dl /root/.docker/cli-plugins/docker-buildx /root/.docker/cli-plugins/docker-buildx
+COPY --from=tools-dl /usr/local/bin/pack /usr/local/bin/pack
+
+# cloud-sdk binaries are a self-contained tree; the apt install this replaces
+# added google-cloud-cli to /usr/lib/google-cloud-sdk, with bin/gcloud on PATH
+# via a symlink in /usr/local/bin.
+COPY --from=gcloud-src /usr/lib/google-cloud-sdk /usr/lib/google-cloud-sdk
+RUN ln -s /usr/lib/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud \
+    && ln -s /usr/lib/google-cloud-sdk/bin/gsutil /usr/local/bin/gsutil \
+    && ln -s /usr/lib/google-cloud-sdk/bin/bq /usr/local/bin/bq \
+    && gcloud version
+
+COPY --from=goimports-build /go/bin/goimports /usr/local/bin/goimports
