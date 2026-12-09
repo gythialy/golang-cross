@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# Print the majors whose published images no longer match their build inputs,
-# one per line as "<major> <reason>".
-#
-# A major needs publishing when either:
-#   version      versions.json pins a different Go patch than the newest image
-#   fingerprint  the build inputs changed since that image was built (a tool pin,
-#                a Dockerfile edit) with the Go version untouched
-#
-# `unknown` means the image predates the fingerprint label, so the inputs cannot
-# be compared. It is not treated as changed: publishing every major on the first
-# merge after this lands would rebuild images that are fine. Pass --bootstrap to
-# publish them anyway.
-#
 # Usage: needs-release.sh <owner> [--bootstrap]
+# Prints "<major> <missing|fingerprint|unknown>" per major that needs
+# publishing. See docs/development.md#what-counts-as-needs-publishing.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)

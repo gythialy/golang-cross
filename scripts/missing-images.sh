@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
-# Print the images a release of <major> at revision <N> still has to publish,
-# one "repo:tag" per line. Empty output means the release is complete.
-#
-# The expected set is exactly what release-golang-cross.yml's skip guard checks:
-# the tools base for every codename, the zig image for every codename plus the
-# codename-less vX.Y.Z-N alias (owned by trixie), and for osxcross both the
-# builder base and the main image built FROM it.
-#
-# Exit 2 means the registry could not be read. Callers must treat that as
-# "refuse to decide", never as "nothing is published".
-#
 # Usage: missing-images.sh <owner> <major> <revision>
+# Prints the "repo:tag" entries a release still has to publish; empty means
+# complete, exit 2 means the registry was unreadable.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
