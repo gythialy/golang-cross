@@ -2,7 +2,6 @@ name: 🤖 Auto Release on Go Update
 
 on:
   schedule:
-    # Daily check at 06:00 UTC
     - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
@@ -61,7 +60,6 @@ jobs:
           else
             bash scripts/check-update.sh | tee /tmp/check-update.log
           fi
-          # consume machine-readable versions block printed by the script
           VERSIONS=$(sed -n '/^##VERSIONS##$/,$p' /tmp/check-update.log)
           GO_VERSION=$(echo "$VERSIONS" | grep '^GO_VERSION=' | cut -d= -f2 || true)
           UPDATED_MAJORS=$(echo "$VERSIONS" | grep '^UPDATED_MAJORS=' | cut -d= -f2 || true)
@@ -182,10 +180,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # versions.json is synced by check-update.sh — include it.
           git add Dockerfile Dockerfile.tools Dockerfile.builder Dockerfile.zig versions.json
-          # Same aggregation the PR title uses (bumped_versions), so a
-          # multi-major bump never reads as a single-version bump here.
+          # Same value the PR title is built from (see bumped_versions above),
+          # so the commit message and the title cannot disagree.
           if [ -n "$BUMPED_VERSIONS" ]; then
             git commit -m "🤖 bump go to $BUMPED_VERSIONS and tools"
           else
@@ -204,7 +201,7 @@ jobs:
     if: needs.detect-and-update.outputs.skip == 'false' && (needs.detect-and-update.outputs.go_changed == 'true' || needs.detect-and-update.outputs.branch_name == 'auto-release/tools')
     # reuse the single builder implementation (versions.json matrix, dual builder)
     # build only the majors that actually moved; publish_latest is true only
-    # when the newest supported major (1.26) is among them
+    # when the newest supported major is among them
     # push_images=false: PR stage builds locally for smoke-test, does NOT
     # publish to the registry; the release workflow publishes after merge
     uses: ./.github/workflows/builder.yml
@@ -228,7 +225,8 @@ jobs:
 
     permissions:
       contents: read  # read-only: this job checks out but never commits or pushes
-      pull-requests: write  # write: opens/edits the auto-release PR and assigns a reviewer
+      pull-requests: write  # write: opens/edits the auto-release PR
+      issues: write  # write: assigns the PR to its owner (assignees are an issue-level API)
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -363,7 +361,6 @@ jobs:
             printf '%s\n' "${drift_note}"
           } >> /tmp/pr-body.md
 
-          # Check if PR already exists for this branch
           EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' 2>/dev/null || echo "")
           if [ -n "$EXISTING_PR" ]; then
             echo "PR #${EXISTING_PR} already exists for branch ${BRANCH}, updating body and assignees"
