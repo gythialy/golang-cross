@@ -184,23 +184,27 @@ Reference configs: `example/sqlite-example/.goreleaser.yml` (osxcross) vs
 
 ## Publishing
 
-A published GitHub release on a tag `vX.Y.Z-N` is the **only** thing that
-publishes images: draft releases never fire, a bare `vX.Y.Z` tag is skipped, and
-the workflows refuse to publish from a branch ref.
+**Merging to `main` publishes.** `publish-on-merge` works out which majors
+drifted from the registry, cuts the `vX.Y.Z-N` release for each and dispatches
+the build against that tag. No release to cut by hand; label the PR
+`skip-release` to publish nothing.
 
-Cut one with [`scripts/release.sh`](scripts/release.sh) — it derives the tag, the
-next free revision and the release notes from `versions.json`, tags the current
-commit (or `--target <ref>`), and prints the `gh release create` command:
+The tag still owns the signature: every image is signed as
+`<workflow>@refs/tags/vX.Y.Z-N`, so the `cosign verify` commands below keep
+working unchanged.
+
+A failed publish is recovered by dispatching against the tag it already has:
 
 ```sh
-scripts/release.sh 1.27.2                     # one line
-scripts/release.sh 1.26.9 1.27.2 --execute    # several majors at once
+gh workflow run release-golang-cross.yml --ref vX.Y.Z-N -f versions=X.Y
 ```
 
-Details in [docs/development.md#cutting-a-release](docs/development.md#cutting-a-release).
+Details in [docs/development.md#publishing](docs/development.md#publishing).
+[`scripts/release.sh`](scripts/release.sh) remains as the emergency path — it
+does the same bookkeeping, then creates the release and dispatches.
 
-- One release publishes one major. Bump several majors and cut several releases
-  — they may point at the same commit.
+- One tag publishes one major. Several bumps in one merge publish several
+  majors — they may point at the same commit.
 - `builder.yml` publishes the zig and `golang-cross-tools` images;
   `release-golang-cross.yml` publishes the osxcross ones (1.24 only).
 - The codename-less aliases (`latest`, `{major}-zig`, `vX.Y.Z-N`, and `{major}`

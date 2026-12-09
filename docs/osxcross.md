@@ -108,22 +108,26 @@ flags and the three-step procedure live in the README —
 
 ## How it is published
 
-The release is cut like any other line — `scripts/release.sh 1.24` prints the
-plan, `--execute` publishes it (see
-[development.md#cutting-a-release](development.md#cutting-a-release)). It is the
-same `vX.Y.Z-N` tag that triggers everything below.
+No different from any other line: merging to `main` publishes it (see
+[development.md#publishing](development.md#publishing)). `publish-on-merge` cuts
+the `vX.Y.Z-N` release and dispatches
+`.github/workflows/release-golang-cross.yml` against that tag, which only builds
+the osxcross majors — currently just 1.24 — that `versions.json` still lists:
 
-`.github/workflows/release-golang-cross.yml` runs on a published release tag
-(`vX.Y.Z-N`) and only builds the osxcross majors — currently just 1.24 — that
-`versions.json` still lists:
-
-1. `resolve` validates that `X.Y.Z` matches the manifest and derives the
-   codename matrix.
-2. A skip guard checks the expected tags for that revision and does nothing if
-   they already exist; a `workflow_dispatch` always rebuilds.
+1. `resolve` validates that `X.Y.Z` matches the manifest, derives the major from
+   the tag and builds the codename matrix.
+2. A skip guard asks `scripts/missing-images.sh` whether every expected image for
+   that revision already exists and does nothing if so; `-f force=true` rebuilds
+   regardless.
 3. Per codename: `build-builder` (tools + osxcross builder, via the reusable
    `builder.yml`), then `release` builds the main image, signs it, verifies the
    signature by tag and smoke-tests it with `example/sqlite-example` on trixie.
+
+A failed publish is recovered by dispatching that same workflow against the tag:
+
+```sh
+gh workflow run release-golang-cross.yml --ref v1.24.13-1 -f versions=1.24
+```
 
 The codename-less `{major}` alias is owned by trixie, so the two build legs
 cannot race for it.
