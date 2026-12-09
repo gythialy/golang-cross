@@ -304,8 +304,12 @@ update_golang_single() {
     GO_CHANGED=true
     sed_inplace "s/ARG GO_VERSION=.*/ARG GO_VERSION=${latest_go_version_bare}/" "$DOCKERFILE"
     echo -e "update golang from $go_version_old to ${latest_go_version_bare}"
-    sync_versions_json "${latest_go_version_bare}" "${latest_go_version}" "${latest_golang_dist_sha}"
-    write_version UPDATED_MAJORS "${latest_go_version_bare}"
+    # sync_versions_json keys on major.minor; passing the full version would
+    # create a .releases["1.27.4"] entry that builder.yml turns into a matrix
+    # row with no codenames. Same for UPDATED_MAJORS, which is the key the
+    # downstream jq lookups use.
+    sync_versions_json "${latest_go_version_bare%.*}" "${latest_go_version}" "${latest_golang_dist_sha}"
+    write_version UPDATED_MAJORS "${latest_go_version_bare%.*}"
   fi
 
   write_version GO_VERSION "${latest_go_version}"
@@ -481,11 +485,17 @@ else
   echo "golang unchanged, skip tool updates"
 fi
 
-# machine-readable versions for CI (consumed by .github/workflows/auto-release-go.yml)
-echo "##VERSIONS##"
-cat "${VERSIONS_ENV}"
+write_version GO_CHANGED "${GO_CHANGED}"
+# Snapshot before the tmp dir is removed and before leaving the repo root:
+# versions.env is a relative path, and the consumer reads the `##VERSIONS##`
+# block to end-of-output, so neither the popd banner nor a late echo may land
+# in it.
+VERSIONS_BLOCK=$(cat "${VERSIONS_ENV}")
 
 # clean tmp files
 rm -rf ${TMP_DIR}
+popd >/dev/null || exit
 
-popd || exit
+# machine-readable versions for CI (consumed by .github/workflows/auto-release-go.yml)
+echo "##VERSIONS##"
+printf '%s\n' "${VERSIONS_BLOCK}"
