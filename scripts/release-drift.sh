@@ -186,7 +186,8 @@ while IFS='|' read -r major version builders codenames; do
     "${major}" "${version}" "${status}" "${revision}" "${missing}" \
     "${newest_image}" "${release_tag}" >>"${tmp}/rows"
 done < <(jq -r '.supported[] as $m
-  | "\($m)|\(.releases[$m].version // "")|\(.releases[$m].builders | join(","))|\(.releases[$m].codenames | join(","))"' versions.json)
+  | (.releases[$m] // {}) as $r
+  | "\($m)|\($r.version // "")|\($r.builders // [] | join(","))|\($r.codenames // [] | join(","))"' versions.json)
 
 case "${format}" in
   json)

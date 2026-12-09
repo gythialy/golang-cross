@@ -29,8 +29,15 @@ jobs:
       - name: Run OS compat check
         id: check
         continue-on-error: true
-        # tee keeps the log for the issue body below.
+        env:
+          # Lifts the unauthenticated 60/hour api.github.com limit the
+          # osxcross-commit probe hits on shared runner addresses.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # `tee` keeps the log for the issue body. Its own exit status would
+        # mask the script's, so pipefail is explicit — without it
+        # steps.check.outcome is always success and the issue below never opens.
         run: |
+          set -o pipefail
           bash scripts/check-os-compat.sh --verbose 2>&1 | tee /tmp/compat.log
 
       - name: Open issue on drift
@@ -57,7 +64,15 @@ jobs:
             echo
             echo "[Workflow run](${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID})"
           } > /tmp/compat-log-body.md
-          gh issue create \
-            --title "🤖 OS compatibility drift in versions.json" \
-            --body-file /tmp/compat-log-body.md \
-            --assignee gythialy 2>&1 || true
+          # One issue for as long as the drift persists: a weekly run that
+          # opened a fresh issue every time is noise nobody reads. Same
+          # list-then-edit shape as release-drift.yml.
+          TITLE="🤖 OS compatibility drift in versions.json"
+          number=$(gh issue list --state open --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"${TITLE}\") | .number][0] // empty")
+          if [ -n "${number}" ]; then
+            gh issue edit "${number}" --body-file /tmp/compat-log-body.md
+          else
+            gh issue create --title "${TITLE}" --body-file /tmp/compat-log-body.md \
+              --assignee gythialy
+          fi
