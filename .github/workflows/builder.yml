@@ -82,6 +82,8 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       matrix_tools: ${{ steps.set-matrix.outputs.matrix_tools }}
+      matrix_tools_assemble: ${{ steps.set-matrix.outputs.matrix_tools_assemble }}
+      matrix_assemble: ${{ steps.set-matrix.outputs.matrix_assemble }}
       latest_major: ${{ steps.latest.outputs.major }}
       revision: ${{ steps.scope.outputs.revision }}
     steps:
@@ -229,6 +231,7 @@ jobs:
         id: set-matrix
         env:
           VERSION: ${{ steps.scope.outputs.version }}
+          PUSH_IMAGES: ${{ inputs.push_images }}
         run: |
           # Each version x codename x builder; the comma-separated version
           # input scopes the build, matrix_tools dedupes to version x codename
@@ -239,8 +242,24 @@ jobs:
             MATRIX=$(jq -c '[.releases | to_entries[] | .key as $m | .value as $v | $v.codenames[] as $c | $v.builders[] as $b | {gover: $m, go_version: $v.version, codename: $c, builder: $b}]' versions.json)
           fi
           MATRIX_TOOLS=$(echo "$MATRIX" | jq -c '[.[] | {gover, go_version, codename}] | unique')
-          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
-          echo "matrix_tools=${MATRIX_TOOLS}" >> "$GITHUB_OUTPUT"
+          # One leg per arch: arm64 runs natively instead of under QEMU.
+          # osxcross is amd64-only; a local --load build is a single image.
+          if [ "$PUSH_IMAGES" = "false" ]; then
+            ARCHES='["amd64"]'
+          else
+            ARCHES='["amd64","arm64"]'
+          fi
+          MATRIX=$(echo "$MATRIX" | jq -c --argjson arches "$ARCHES" '[.[] | . as $e | (if $e.builder == "zig" then $arches else ["amd64"] end)[] as $a | $e + {arch: $a}]')
+          # tools is always both arches: it is pushed even in the PR stage.
+          MATRIX_TOOLS=$(echo "$MATRIX_TOOLS" | jq -c '[.[] | . + {arch: "amd64"}, . + {arch: "arm64"}]')
+          MATRIX_TOOLS_ASSEMBLE=$(echo "$MATRIX_TOOLS" | jq -c '[.[] | {gover, go_version, codename}] | unique')
+          MATRIX_ASSEMBLE=$(echo "$MATRIX" | jq -c '[.[] | select(.builder == "zig") | {gover, go_version, codename, builder}] | unique')
+          {
+            echo "matrix=${MATRIX}"
+            echo "matrix_tools=${MATRIX_TOOLS}"
+            echo "matrix_tools_assemble=${MATRIX_TOOLS_ASSEMBLE}"
+            echo "matrix_assemble=${MATRIX_ASSEMBLE}"
+          } >> "$GITHUB_OUTPUT"
           echo "Matrix: ${MATRIX}"
 
       - name: Resolve latest major
@@ -261,13 +280,8 @@ jobs:
   # image that was only --load'ed into the local daemon of another job.
   build-tools:
     needs: load-versions
-    runs-on: ubuntu-latest
-    # Publishing is exclusive per published tag, not per ref: the group names
-    # the exact tools tag this leg pushes (major x codename at this ref). Two
-    # runs publishing the same tag — e.g. a direct dispatch and a
-    # release-created run that workflow_calls this file — still serialize,
-    # while independent legs of one run build in parallel. The previous
-    # per-ref group queued every leg behind the previous one.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    # Exclusive per published tag, so same-tag runs serialize but legs run in parallel.
     #
     # Job-level, not workflow-level: this file is also `workflow_call`ed, where
     # `github.workflow` resolves to the CALLER's name and a workflow-level group
@@ -275,7 +289,7 @@ jobs:
     # callers. A no-op here (if job-level were ever ignored in a called
     # workflow) degrades to today's behaviour rather than breaking publishing.
     concurrency:
-      group: golang-cross-publish-tools-${{ github.ref }}-${{ matrix.gover }}-${{ matrix.codename }}
+      group: golang-cross-publish-tools-${{ github.ref }}-${{ matrix.gover }}-${{ matrix.codename }}-${{ matrix.arch }}
       cancel-in-progress: false
     strategy:
       # One leg per major x codename. Without this, the first leg to fail
@@ -350,8 +364,9 @@ jobs:
         with:
           context: .
           file: Dockerfile.tools
-          push: true
-          platforms: linux/amd64,linux/arm64
+          # Untagged by digest; assemble-tools owns the tag.
+          outputs: type=image,name=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools,push-by-digest=true,name-canonical=true,push=true
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             GO_VERSION=${{ steps.tools.outputs.go_bare }}
             OS_CODENAME=${{ matrix.codename }}
@@ -362,44 +377,110 @@ jobs:
           # The legacy gha scope stays as a read fallback for one transition
           # run; nothing new is written there.
           cache-from: |
-            type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }}
+            type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }}-${{ matrix.arch }}
             type=gha,scope=tools
-          cache-to: type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }},mode=max
+          cache-to: type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }}-${{ matrix.arch }},mode=max
 
-      - name: Sign the images
-        # Always pushed above, so a missing digest means an action regression.
+      - name: Export the per-arch digest
         run: |
           if [ -z "$DIGEST" ]; then
-            echo "push=true but the build-push step produced no digest; refusing to sign an empty reference" >&2
+            echo "the build-push step produced no digest; refusing to assemble from nothing" >&2
             exit 1
           fi
-          echo "signing ghcr.io/${REPO_OWNER}/golang-cross-tools@${DIGEST}"
-          cosign sign --yes "ghcr.io/${REPO_OWNER}/golang-cross-tools@${DIGEST}"
-
-          # Verify by TAG, after this push, for the reason spelled out in
-          # release-golang-cross.yml: signing the digest only proves something
-          # was signed, while the tag is what consumers resolve. This is the
-          # check that catches a `load:`/push mix-up signing the wrong manifest
-          # — it caught exactly that for v1.24.13-0's osxcross images, and the
-          # two signing paths here never had it.
-          #
-          # Identity is builder.yml@${GITHUB_REF}, not the caller's name: a
-          # reusable workflow's certificate names the called workflow. Verified
-          # against published images — the tag release is
-          # builder.yml@refs/tags/v1.27.4-0, the PR stage is
-          # builder.yml@refs/heads/<branch>.
-          TAG="v${GO_BARE}-${REVISION}-${OS_CODENAME}"
-          echo "verifying ghcr.io/${REPO_OWNER}/golang-cross-tools:${TAG}"
-          cosign verify "ghcr.io/${REPO_OWNER}/golang-cross-tools:${TAG}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/builder.yml@${GITHUB_REF}"
-        shell: bash
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
         env:
           DIGEST: ${{ steps.buildpush.outputs.digest }}
+
+      - name: Hand the digest to the assemble job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tools-digest-${{ matrix.gover }}-${{ matrix.codename }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+  # Joins the per-arch digests into the tagged manifest list and signs it.
+  assemble-tools:
+    needs: [load-versions, build-tools]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: golang-cross-publish-tools-assemble-${{ github.ref }}-${{ matrix.gover }}-${{ matrix.codename }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.load-versions.outputs.matrix_tools_assemble) }}
+
+    permissions:
+      id-token: write  # write: keyless cosign signing of the tools manifest list
+      packages: write  # write: creates the tools tags
+      contents: read
+
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Get Repo Owner
+        id: get_repo_owner
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "repo_owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ steps.get_repo_owner.outputs.repo_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Collect the per-arch digests
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: tools-digest-${{ matrix.gover }}-${{ matrix.codename }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Create the manifest list
+        env:
           REPO_OWNER: ${{ steps.get_repo_owner.outputs.repo_owner }}
-          GO_BARE: ${{ steps.tools.outputs.go_bare }}
+          GO_VERSION: ${{ matrix.go_version }}
           REVISION: ${{ needs.load-versions.outputs.revision }}
           OS_CODENAME: ${{ matrix.codename }}
+        run: |
+          set -euo pipefail
+          REF="ghcr.io/${REPO_OWNER}/golang-cross-tools:v${GO_VERSION#go}-${REVISION}-${OS_CODENAME}"
+          sources=()
+          for f in "${RUNNER_TEMP}"/digests/*; do
+            sources+=("ghcr.io/${REPO_OWNER}/golang-cross-tools@sha256:$(basename "$f")")
+          done
+          if [ "${#sources[@]}" -lt 2 ]; then
+            echo "expected a digest per arch, got ${#sources[@]}: ${sources[*]}" >&2
+            exit 1
+          fi
+          docker buildx imagetools create -t "$REF" "${sources[@]}"
+          docker buildx imagetools inspect "$REF"
+
+      - name: Sign and verify the manifest list
+        env:
+          REPO_OWNER: ${{ steps.get_repo_owner.outputs.repo_owner }}
+          GO_VERSION: ${{ matrix.go_version }}
+          REVISION: ${{ needs.load-versions.outputs.revision }}
+          OS_CODENAME: ${{ matrix.codename }}
+        run: |
+          set -euo pipefail
+          REF="ghcr.io/${REPO_OWNER}/golang-cross-tools:v${GO_VERSION#go}-${REVISION}-${OS_CODENAME}"
+          DIGEST=$(docker buildx imagetools inspect "$REF" | sed -n 's/^Digest: *//p')
+          [ -n "$DIGEST" ] || { echo "no digest for ${REF}" >&2; exit 1; }
+          cosign sign --yes "${REF}@${DIGEST}"
+          # Verify by TAG, not digest: the tag is what consumers resolve, so it
+          # is what has to be proven signed (see the note in
+          # release-golang-cross.yml). Identity names builder.yml because a
+          # reusable workflow's certificate names the called workflow.
+          cosign verify "$REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/builder.yml@${GITHUB_REF}"
 
   build:
     needs: [load-versions, build-tools]
@@ -408,14 +489,14 @@ jobs:
     # The codename-less aliases still have exactly one owner leg (trixie zig),
     # so splitting the group cannot create a last-writer-wins race on them.
     concurrency:
-      group: golang-cross-publish-build-${{ github.ref }}-${{ matrix.builder }}-${{ matrix.gover }}-${{ matrix.codename }}
+      group: golang-cross-publish-build-${{ github.ref }}-${{ matrix.builder }}-${{ matrix.gover }}-${{ matrix.codename }}-${{ matrix.arch }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.load-versions.outputs.matrix) }}
 
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     continue-on-error: false
 
     permissions:
@@ -529,10 +610,10 @@ jobs:
           # trigger — conditioning on it silently disabled pushing when the
           # release ran on push events (empty-digest cosign failure).
           load: ${{ inputs.push_images == false }}
-          push: ${{ inputs.push_images != false }}
-          # zig ships multi-arch; osxcross stays amd64-only. Local builds
-          # (push_images=false) load a single amd64 image for docker run.
-          platforms: ${{ matrix.builder == 'zig' && inputs.push_images != false && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          # zig pushes by digest (assemble-zig tags it); osxcross is single-arch.
+          push: ${{ matrix.builder != 'zig' && inputs.push_images != false }}
+          outputs: ${{ matrix.builder == 'zig' && inputs.push_images != false && format('type=image,name=ghcr.io/{0}/{1},push-by-digest=true,name-canonical=true,push=true', steps.get_repo_owner.outputs.repo_owner, steps.dockerfile.outputs.image) || '' }}
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             GO_VERSION=${{ steps.dockerfile.outputs.go_bare }}
             REVISION=${{ needs.load-versions.outputs.revision }}
@@ -546,12 +627,12 @@ jobs:
           # builder x codename but shared across majors: layer identity below
           # the FROM-tools layer no longer depends on the Go patch.
           cache-from: |
-            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) }}
+            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1}-{2}', steps.get_repo_owner.outputs.repo_owner, matrix.codename, matrix.arch) }}
           cache-to: |
-            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) }}
+            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1}-{2},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename, matrix.arch) }}
 
       - name: Sign the images
-        if: inputs.push_images != false
+        if: inputs.push_images != false && matrix.builder != 'zig'
         run: |
           if [ -z "$DIGEST" ]; then
             echo "push=true but the build-push step produced no digest; refusing to sign an empty reference" >&2
@@ -578,10 +659,30 @@ jobs:
           OS_CODENAME: ${{ matrix.codename }}
           TAG_SUFFIX: ${{ steps.dockerfile.outputs.tag_suffix }}
 
+      - name: Export the per-arch digest
+        if: inputs.push_images != false && matrix.builder == 'zig'
+        run: |
+          if [ -z "$DIGEST" ]; then
+            echo "the build-push step produced no digest; refusing to assemble from nothing" >&2
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.buildpush.outputs.digest }}
+
+      - name: Hand the digest to the assemble job
+        if: inputs.push_images != false && matrix.builder == 'zig'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zig-digest-${{ matrix.gover }}-${{ matrix.codename }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
       # PR-stage zig smoke test runs HERE: the image was --load'ed into this
       # job's daemon and nothing was pushed, so no other job can pull it.
       - name: Smoke-test zig image (PR verification)
-        if: matrix.builder == 'zig' && inputs.push_images == false && matrix.codename == 'trixie'
+        if: matrix.builder == 'zig' && inputs.push_images == false && matrix.codename == 'trixie' && matrix.arch == 'amd64'
         env:
           REPO_OWNER: ${{ steps.get_repo_owner.outputs.repo_owner }}
           GO_BARE: ${{ steps.dockerfile.outputs.go_bare }}
@@ -591,3 +692,111 @@ jobs:
           echo "smoke-testing ${IMAGE}"
           cd example/sqlite-example && make smoke-test IMAGE="${IMAGE}" CONFIG=.goreleaser.zig.yml
           cd ../openssl-example && make smoke-test IMAGE="${IMAGE}"
+
+  # Joins the per-arch zig digests, creates every alias tag and signs it.
+  assemble-zig:
+    needs: [load-versions, build]
+    if: inputs.push_images != false
+    runs-on: ubuntu-latest
+    concurrency:
+      group: golang-cross-publish-zig-assemble-${{ github.ref }}-${{ matrix.gover }}-${{ matrix.codename }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.load-versions.outputs.matrix_assemble) }}
+
+    permissions:
+      id-token: write  # write: keyless cosign signing of the zig manifest list
+      packages: write  # write: creates the zig tags
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Get Repo Owner
+        id: get_repo_owner
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "repo_owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Select Dockerfile by builder
+        id: dockerfile
+        env:
+          GO_VERSION: ${{ matrix.go_version }}
+        run: |
+          {
+            echo "go_bare=${GO_VERSION#go}"
+            echo "image=golang-cross"
+            echo "tag_suffix=-zig"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross
+          tags: |
+            type=raw,value=latest,enable=${{ inputs.publish_latest != false && matrix.gover == needs.load-versions.outputs.latest_major && matrix.codename == 'trixie' }}
+            type=raw,value=v${{ steps.dockerfile.outputs.go_bare }}-${{ needs.load-versions.outputs.revision }}-${{ matrix.codename }}-zig
+            type=raw,value=${{ matrix.gover }}-zig,enable=${{ matrix.codename == 'trixie' }}
+            type=raw,value=${{ matrix.gover }}-${{ matrix.codename }}-zig
+            type=raw,value=v${{ steps.dockerfile.outputs.go_bare }}-${{ needs.load-versions.outputs.revision }},enable=${{ matrix.codename == 'trixie' }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ steps.get_repo_owner.outputs.repo_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Collect the per-arch digests
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: zig-digest-${{ matrix.gover }}-${{ matrix.codename }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Create the manifest list for every alias
+        env:
+          REPO_OWNER: ${{ steps.get_repo_owner.outputs.repo_owner }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          sources=()
+          for f in "${RUNNER_TEMP}"/digests/*; do
+            sources+=("ghcr.io/${REPO_OWNER}/golang-cross@sha256:$(basename "$f")")
+          done
+          if [ "${#sources[@]}" -lt 2 ]; then
+            echo "expected a digest per arch, got ${#sources[@]}: ${sources[*]}" >&2
+            exit 1
+          fi
+          args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+
+      - name: Sign and verify the manifest list
+        env:
+          REPO_OWNER: ${{ steps.get_repo_owner.outputs.repo_owner }}
+          GO_BARE: ${{ steps.dockerfile.outputs.go_bare }}
+          REVISION: ${{ needs.load-versions.outputs.revision }}
+          OS_CODENAME: ${{ matrix.codename }}
+        run: |
+          set -euo pipefail
+          REF="ghcr.io/${REPO_OWNER}/golang-cross:v${GO_BARE}-${REVISION}-${OS_CODENAME}-zig"
+          DIGEST=$(docker buildx imagetools inspect "$REF" | sed -n 's/^Digest: *//p')
+          [ -n "$DIGEST" ] || { echo "no digest for ${REF}" >&2; exit 1; }
+          cosign sign --yes "${REF}@${DIGEST}"
+          cosign verify "$REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/builder.yml@${GITHUB_REF}"
