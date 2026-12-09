@@ -25,8 +25,10 @@ tests, bumping Go and publishing a release.
 
 Docker with buildx, `bash`, `jq`, and `gh` for the Actions side. The published
 zig images are multi-arch (`linux/amd64` + `linux/arm64`); the osxcross images
-are `linux/amd64` only. Building the zig image is minutes with a warm layer
-cache, the osxcross builder is ~20–30 minutes per codename because it compiles
+are `linux/amd64` only. CI builds each architecture on its own runner (the
+arm64 leg on a native arm runner, not QEMU) and assembles the manifest list
+afterwards. Building the zig image is minutes with a warm layer cache, the
+osxcross builder is ~20–30 minutes per codename because it compiles
 clang/cctools against the macOS SDK.
 
 ## Build the images locally
