@@ -329,6 +329,8 @@ for i in "${!tags[@]}"; do
   printf 'command %d:\n  ' $((i + 1))
   printf '%s ' "${cmd[@]}"
   printf '\n'
+  printf 'then:  gh workflow run release-golang-cross.yml --ref %s -f versions=%s\n' \
+    "${tags[${i}]}" "${bares[${i}]%.*}"
 done
 
 if [ "${execute}" != 1 ]; then
@@ -343,6 +345,10 @@ for i in "${!tags[@]}"; do
     cmd+=(--latest=false)
   fi
   "${cmd[@]}"
+  # A GITHUB_TOKEN-created tag fires no `release` event, so the publish has to
+  # be dispatched explicitly. This is the same pair publish-on-merge runs.
+  gh workflow run release-golang-cross.yml --ref "${tags[${i}]}" \
+    -f versions="${bares[${i}]%.*}"
 done
 
 printf '\nrelease(s) created. follow the publishing runs with:\n'

@@ -1,13 +1,7 @@
 name: Publish on merge
 
-# Merging to main decides what to publish: which majors drifted from the
-# registry, at which build revision, and therefore which tag gets cut. The tag
-# is created here with GITHUB_TOKEN, which cannot trigger `release: created`
-# (workflow_dispatch is the documented exception), so this dispatches
-# release-golang-cross.yml against the tag explicitly.
-#
-# Publishing stays tag-driven on purpose: the signature then pins a commit
-# (`<workflow>@refs/tags/vX.Y.Z-N`), which is what downstreams already verify.
+# GITHUB_TOKEN-created tags cannot trigger `release: created`, so the publish
+# is dispatched explicitly. See docs/development.md#publishing.
 on:
   push:
     branches: [main]
