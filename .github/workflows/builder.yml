@@ -291,7 +291,8 @@ jobs:
         env:
           GO_VERSION: ${{ matrix.go_version }}
         run: |
-          # strip leading "go" from version for the tools image tag
+          # Docker Hub tags carry the bare version (1.26.6), versions.json the
+          # prefixed one (go1.26.6).
           GO_BARE="${GO_VERSION#go}"
           echo "go_bare=${GO_BARE}" >> "$GITHUB_OUTPUT"
 
@@ -380,12 +381,10 @@ jobs:
           BUILDER: ${{ matrix.builder }}
           GO_VERSION: ${{ matrix.go_version }}
         run: |
-          # strip leading "go" from version for golang official image tags
           GO_BARE="${GO_VERSION#go}"
           echo "go_bare=${GO_BARE}" >> "$GITHUB_OUTPUT"
           if [ "$BUILDER" = "zig" ]; then
             echo "file=Dockerfile.zig" >> "$GITHUB_OUTPUT"
-            # zig builds publish to the main golang-cross repo, tag suffixed with -zig
             echo "image=golang-cross" >> "$GITHUB_OUTPUT"
             echo "tag_suffix=-zig" >> "$GITHUB_OUTPUT"
           else
@@ -471,7 +470,6 @@ jobs:
             ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha,mode=max' }}
 
       - name: Sign the images
-        # Nothing is published when building locally for the PR smoke-test.
         if: inputs.push_images != false
         run: |
           if [ -z "$DIGEST" ]; then

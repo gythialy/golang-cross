@@ -1,14 +1,10 @@
-# EXPERIMENTAL: zig-based cross-compilation toolchain
+# zig-based cross-compilation toolchain — the default builder for every
+# supported major (versions.json `builders: ["zig"]`); Dockerfile.builder stays
+# for the 1.24 osxcross line.
 #
-# Goal: replace Dockerfile.builder (golang-cross-builder, 8.53GB) with
-# golang official image + zig (single ~100MB binary) + macOS SDK.
-# zig cc replaces: mingw-w64 (windows), musl-tools (linux static),
+# golang official image + zig (single ~100MB binary) + macOS SDK, replacing
+# mingw-w64 (windows), musl-tools (linux static),
 # crossbuild-essential-arm64/armhf (arm), and osxcross (darwin).
-#
-# Image size: ~8.5GB (current builder) -> ~2GB (this image).
-#
-# Usage:
-#   docker build --platform linux/amd64 -f Dockerfile.zig -t ghcr.io/gythialy/golang-cross:zig-experimental .
 #
 # Notes / known limitations (verified 2026-08-14 with go-sqlite3 cgo):
 #   - darwin targets require explicit -isysroot / -L / -F (zig does NOT
@@ -16,7 +12,7 @@
 #   - darwin linking requires -ldflags "-s -w" (skips dsymutil which is
 #     not shipped here; goreleaser defaults to -s -w)
 #   - zig target must be version-less ("x86_64-macos"); "x86_64-macos.13"
-#     fails with InvalidOperatingSystemVersion on zig 0.16
+#     fails with InvalidOperatingSystemVersion
 
 # NOTE: GO_VERSION is WITHOUT the "go" prefix. Together with REVISION below it
 # selects the shared golang-cross-tools base image tag
@@ -37,7 +33,8 @@ FROM ghcr.io/gythialy/osx-sdk:${OSK_SDK:-macos-13} AS osx-sdk
 # golang-cross-tools base; this image only adds zig + the macOS SDK.
 FROM ghcr.io/gythialy/golang-cross-tools:v${GO_VERSION}-${REVISION:-0}-${OS_CODENAME:-trixie}
 
-# Re-declare ARG after FROM to make it available in this stage
+# Docker drops ARGs at a stage boundary: without this re-declaration the FROM
+# line above cannot be parameterised from the build args.
 ARG OS_CODENAME=trixie
 ARG ZIG_VERSION=0.17.1
 ARG TARGETARCH

@@ -2,7 +2,7 @@
 # GO_VERSION is bare (no "go" prefix). Together with REVISION below it selects
 # the golang-cross-tools base image tag (v<GO_VERSION>-<REVISION>-<OS_CODENAME>)
 # for the osxcross builder — which tracks the osxcross baseline (1.24), NOT the
-# newest major (1.26 is zig and has no builder image).
+# newest major (that one is zig and has no builder image).
 ARG GO_VERSION=1.24.13
 ARG OS_CODENAME=trixie
 ARG OSK_SDK=macos-13
@@ -19,7 +19,8 @@ FROM ghcr.io/gythialy/osx-sdk:${OSK_SDK:-macos-13} AS osx-sdk
 # golang image invalidated this ~30min stage on every Go patch bump.
 FROM buildpack-deps:${OS_CODENAME:-trixie} AS osxcross-builder
 
-# Re-declare ARG after FROM to make it available in this stage
+# Docker drops ARGs at a stage boundary: without this re-declaration the FROM
+# line above cannot be parameterised from the build args.
 ARG OS_CODENAME=trixie
 ARG TARGETARCH
 
@@ -83,7 +84,7 @@ ENV PATH=/usr/local/bin:${OSX_CROSS_PATH}/target/bin:$PATH
 
 WORKDIR "${OSX_CROSS_PATH}"
 
-# install osxcross (shallow fetch of the pinned commit only, not the whole history)
+# install osxcross
 RUN \
   git init -q . \
   && git remote add origin https://github.com/tpoechtrager/osxcross.git \
@@ -138,7 +139,6 @@ RUN \
 # so the release toolchain is defined in one place (Dockerfile.tools).
 FROM ghcr.io/gythialy/golang-cross-tools:v${GO_VERSION:-1.24.13}-${REVISION:-0}-${OS_CODENAME:-trixie}
 
-# Re-declare ARG after FROM to make it available in this stage
 ARG OS_CODENAME=trixie
 
 ENV OSX_CROSS_PATH=/osxcross
