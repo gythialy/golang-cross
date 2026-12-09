@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# Print the build-input fingerprint of an image: a hash over the files and the
-# manifest entry that decide what goes into it, and nothing else.
-#
-# Not the commit SHA from org.opencontainers.image.revision -- that moves on
-# every merge, so a docs-only commit would read as "needs rebuilding". This
-# changes only when the image itself would.
-#
-# Usage: build-fingerprint.sh <tools|major> [builder]
-#   build-fingerprint.sh tools            # Dockerfile.tools
-#   build-fingerprint.sh 1.27 zig         # Dockerfile.tools + Dockerfile.zig + manifest entry
-#   build-fingerprint.sh 1.24 osxcross    # Dockerfile.tools + Dockerfile.builder + manifest entry
+# Usage: build-fingerprint.sh <tools|major> [zig|osxcross|main]
+# Prints a hash over the inputs that decide an image's contents. See
+# docs/development.md#what-counts-as-needs-publishing for why it is not the SHA.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Print the build-input fingerprint recorded on a published image, or nothing
-# when the image has no such label (published before the label existed).
-#
 # Usage: published-fingerprint.sh <owner> <image> <tag>
+# Prints the io.gythialy.build-fingerprint label, empty for images published
+# before it existed.
 set -euo pipefail
 
 owner=${1:?usage: published-fingerprint.sh <owner> <image> <tag>}

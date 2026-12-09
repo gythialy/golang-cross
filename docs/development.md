@@ -16,9 +16,9 @@ tests, bumping Go and publishing a release.
 | `Dockerfile.builder` | osxcross builder, FROM the tools image (legacy, 1.24 only) |
 | `Dockerfile` | osxcross main image, FROM the builder image |
 | `entrypoint.sh` | imports `PRIVATE_KEY` when set, then runs `goreleaser "$@"` |
-| `scripts/` | `check-update.sh`, `check-os-compat.sh`, `clean-cache.sh`, `llvm.sh`, `registry-tags.sh`, `release-drift.sh`, `release.sh` (cut a release) |
+| `scripts/` | `check-update.sh` (bump), `publish` helpers (`build-fingerprint.sh`, `published-fingerprint.sh`, `needs-release.sh`, `missing-images.sh`), `release-drift.sh`, `release.sh` (emergency publish), plus `check-os-compat.sh`, `clean-cache.sh`, `llvm.sh`, `registry-tags.sh` |
 | `example/` | `sqlite-example` (cgo + sqlite3) and `openssl-example` (cgo + OpenSSL), each with a smoke test |
-| `.github/workflows/` | publishing, the nightly bump PR, the drift check, the SDK build, housekeeping |
+| `.github/workflows/` | `publish-on-merge.yml` (merge publishes), `builder.yml` + `release-golang-cross.yml` (the build), the nightly bump PR, the drift check, the SDK build, housekeeping |
 | `docs/` | this guide and the legacy osxcross notes |
 
 ## Prerequisites
@@ -127,12 +127,14 @@ The daily `auto-release` workflow does the mechanical part:
    `versions.json` alone: `Dockerfile.zig` follows the newest major, while
    `Dockerfile.builder` and the main image's `ARG BUILDER_TAG` follow the
    **osxcross** baseline (1.24), not the newest.
-3. It commits to the auto-release branch and opens/updates one PR.
+3. It commits to the auto-release branch and opens/updates one PR carrying the
+   `auto-release` label.
 
-Merging that PR changes nothing in the registry — publishing still needs a
-release tag (§ next). Two manual paths exist: `workflow_dispatch` with
-`tools_only=true` bumps only the tool versions, and editing `versions.json` by
-hand is fine as long as the shape matches:
+Merging that PR **publishes** (§ next): `publish-on-merge` cuts the release and
+dispatches the build. Label the PR `skip-release` before merging to publish
+nothing. Two manual paths exist: `workflow_dispatch` with `tools_only=true`
+bumps only the tool versions, and editing `versions.json` by hand is fine as
+long as the shape matches:
 
 ```json
 {
@@ -153,74 +155,116 @@ hand is fine as long as the shape matches:
 Do not hand-write `sha256` — take it from the `go.dev/dl/?mode=json` entry for
 that version.
 
-## Cutting a release
+## Publishing
 
-A published release on a tag `vX.Y.Z-N` is the only trigger that publishes, so
-cutting one is a normal step after a manifest bump. `scripts/release.sh` does the
-bookkeeping and stops before pushing:
+**Merging to `main` publishes.** No release to cut, no tag to name by hand.
+
+```
+merge to main ──► publish-on-merge.yml
+                    ├─ resolve the merged PR by commit
+                    ├─ classify it by label
+                    ├─ needs-release.sh: which majors drifted from the registry
+                    ├─ derive N per major
+                    └─ gh release create vX.Y.Z-N  ──►  gh workflow run --ref vX.Y.Z-N
+                                                                     │
+                                            release-golang-cross.yml ┘
+                                              build, sign, verify, smoke-test
+```
+
+The tag is created with `GITHUB_TOKEN`, which cannot trigger `release: created`
+(`workflow_dispatch` is the documented exception), so the dispatch is explicit.
+Publishing stays tag-driven on purpose: the cosign identity is
+`<workflow>@refs/tags/vX.Y.Z-N`, which pins a commit and is what downstreams
+already verify. Nothing about the signature changed.
+
+### What counts as "needs publishing"
+
+`scripts/needs-release.sh` asks two questions per supported major:
+
+| reason | meaning |
+| --- | --- |
+| `missing` | `versions.json` pins a Go patch that has no image yet |
+| `fingerprint` | the build inputs moved since the image was built |
+| `unknown` | the image predates the fingerprint label; skipped unless `--bootstrap` |
+
+The fingerprint is a hash over `Dockerfile.tools`, the builder's Dockerfile and
+the major's `versions.json` entry (`scripts/build-fingerprint.sh`), stamped on
+the image as `io.gythialy.build-fingerprint` and read back with
+`scripts/published-fingerprint.sh`. It exists because a tools-only bump does not
+touch `versions.json` — with a manifest-only diff it would publish nothing, and
+the images would keep serving the old toolchain silently.
+
+The commit SHA in `org.opencontainers.image.revision` is not the fingerprint: it
+moves on every merge, so a docs-only commit would read as a rebuild.
+
+### Classification
+
+| label on the merged PR | publishes |
+| --- | --- |
+| `skip-release` | nothing |
+| anything else, or none | whatever drifted |
+| — (`majors` input passed) | exactly those majors |
+
+A direct push to `main` has no PR to classify and never publishes.
+
+### Deriving `N`
+
+`N` is one past the highest existing `vX.Y.Z-N` tag **for that Go patch**. A tag
+whose image set is incomplete is a half-finished publish: `publish-on-merge`
+resumes that `N` rather than cutting the next one and stranding it. `N` is the
+build revision — the same Go version rebuilt for a tool bump or a signing fix.
+
+`scripts/missing-images.sh` answers "is this release complete?", and is the same
+list `release-golang-cross.yml`'s skip guard uses.
+
+### Recovering a failed publish
+
+The tag is the anchor, so recovery is always "re-dispatch against the tag it
+already has":
 
 ```sh
-scripts/release.sh 1.27.2                     # dry run, tags the current commit
+gh workflow run release-golang-cross.yml --ref vX.Y.Z-N -f versions=1.27
+```
+
+The skip guard decides what that does:
+
+| state | result |
+| --- | --- |
+| every expected image exists | `skip=true`, nothing rebuilt |
+| partly published | rebuilds |
+| `-f force=true` | rebuilds regardless, orphaning the old digests on purpose |
+
+Resuming from the **tag** is the whole point: re-running `publish-on-merge`
+would derive `N+1` and leave the original tag empty.
+
+### `scripts/release.sh`
+
+Kept as the emergency path — it does the same bookkeeping by hand, and now also
+dispatches, because a `GITHUB_TOKEN`-created tag fires no event:
+
+```sh
+scripts/release.sh 1.27.2                     # dry run
 scripts/release.sh 1.26.9 1.27.2 --execute    # one release per major
-scripts/release.sh 1.27 -t origin/main        # tag a specific commit/ref
+scripts/release.sh 1.27 -t origin/main        # a specific commit/ref
 ```
 
-The target defaults to **the current commit** (`HEAD`), so switch to or verify
-the commit you mean to publish first; `-t/--target` overrides it. One release
-publishes one major, so several bumped majors are passed as several versions.
+It resolves the major, checks the manifest at the target commit, picks the first
+free `N`, decides `--latest` (only the newest major, or GitHub badges whichever
+release was created last), writes notes to `.git/release-notes-<tag>.md`, and
+refuses a tag that already exists. Options: `-t/--target REF`,
+`-n/--revision N`, `--previous TAG`, `--notes FILE`, `--latest` /
+`--no-latest`, `--execute`.
 
-It reads `versions.json` and the tag list, then:
-
-- resolves the major from the version (`1.27.2`, `go1.27.2` or just `1.27` all
-  work) and refuses a major that is not `supported` (publishing an EOL line only
-  creates drift);
-- checks that the version matches the manifest — including at the target commit,
-  so tagging the wrong sha fails locally instead of in `resolve`;
-- picks the first free revision `N` for each version (`--revision N` to be
-  explicit — with several versions it applies to all of them) and refuses a tag
-  that already exists;
-- decides `--latest`: on only for the newest supported major;
-- generates English notes from the manifest: the tags each repository will get,
-  the trixie ownership rule, and `cosign verify` snippets with the right identity
-  per builder (written to `.git/release-notes-<tag>.md`, editable before hand).
-
-Options: `-t/--target REF` (default `HEAD`), `-n/--revision N`, `--previous TAG`
-(changelog base), `--notes FILE` (single version only), `--latest` /
-`--no-latest`, `--execute`. A major may appear only once, and a duplicate is
-refused before anything is printed.
-
-The raw command it ends up running is:
-
-```sh
-gh release create vX.Y.Z-N --target <full-sha> --title vX.Y.Z-N \
-  --notes-file .git/release-notes-vX.Y.Z-N.md --latest=false
-```
-
-Things that stay manual:
-
-- `N` is the build revision: the same Go version rebuilt (tool bump, signing
-  fix). Cut the next free `N` rather than rebuilding an existing one — a rebuild
-  moves the tags and orphans the old digests.
-- One release publishes one major; several majors bumped together means several
-  releases, possibly on the same commit. Run the script once per major.
-
-What runs ([`builder.yml`](../.github/workflows/builder.yml),
-[`release-golang-cross.yml`](../.github/workflows/release-golang-cross.yml)): the
-zig and tools images for that one major, plus — for a major that still lists the
-`osxcross` builder — the builder and main osxcross images. Every image is
-keylessly signed at the tag; `release-golang-cross.yml` also verifies its own
-signature by tag after signing.
+### Aliases and drift
 
 The codename-less aliases (`latest`, `{major}-zig`, `{major}`, `vX.Y.Z-N`) are
 owned by exactly one codename (trixie), so the two legs cannot race for them.
 
-`release-drift.yml` then re-checks `versions.json` against the registry (weekly,
+`release-drift.yml` re-checks `versions.json` against the registry (weekly,
 after every release, and on `workflow_dispatch`) and keeps a single tracking
 issue open while any supported major is not properly released. The issue body
 carries copy-pasteable publish commands, pinned to the commit the check read so a
-release cut later still tags the manifest that pins the patch, and the issue
-closes itself once the publish run finishes with the full expected tag set. Run
-the check by hand with:
+release cut later still tags the manifest that pins the patch. Run it by hand:
 
 ```sh
 bash scripts/release-drift.sh --markdown   # 0 ok, 1 drift, 2 registry unreadable
@@ -239,6 +283,7 @@ bash -n scripts/*.sh scripts/lib/*.sh
 shellcheck -x scripts/*.sh scripts/lib/*.sh
 actionlint                              # also parses every workflow as a side effect
 python3 -c 'import yaml,glob;[yaml.safe_load(open(f)) for f in glob.glob(".github/workflows/*.y*ml")]'
+bash scripts/needs-release.sh gythialy --bootstrap   # every major reported `unknown` until it is republished
 ```
 
 `actionlint` is worth running on workflow changes. The current baseline is 13
@@ -252,9 +297,11 @@ smoke test (§ above).
 
 | file | audience |
 | --- | --- |
-| [README](../README.md) | users: pulling, pinning, verifying, migrating |
+| [README](../README.md) | users: what it is, quick start, image tags |
+| [verifying-images.md](verifying-images.md) | users: cosign identity, digest-pinning traps |
+| [migrating-to-zig.md](migrating-to-zig.md) | users: `CC`/`CXX` mapping away from osxcross |
 | [osxcross.md](osxcross.md) | the legacy toolchain's images, signatures and publishing |
-| this file | maintainers: building, testing, bumping, releasing |
+| this file | maintainers: building, testing, bumping, publishing |
 
 The README is deliberately version-agnostic — supported versions live in
 `versions.json`, so adding a Go version must never require a README edit.
