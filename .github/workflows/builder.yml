@@ -262,12 +262,12 @@ jobs:
   build-tools:
     needs: load-versions
     runs-on: ubuntu-latest
-    # Publishing is exclusive per ref across BOTH workflows that can publish:
-    # this job, the `build` job below, and release-golang-cross.yml's `release`
-    # job all take this group. Without it a `gh workflow run builder.yml --ref
-    # vX.Y.Z-N` and a `release: created` run for the same tag are two different
-    # workflow-level groups, so they can push the same tags at once — the build
-    # is not reproducible, so one digest ends up untagged with a live signature.
+    # Publishing is exclusive per published tag, not per ref: the group names
+    # the exact tools tag this leg pushes (major x codename at this ref). Two
+    # runs publishing the same tag — e.g. a direct dispatch and a
+    # release-created run that workflow_calls this file — still serialize,
+    # while independent legs of one run build in parallel. The previous
+    # per-ref group queued every leg behind the previous one.
     #
     # Job-level, not workflow-level: this file is also `workflow_call`ed, where
     # `github.workflow` resolves to the CALLER's name and a workflow-level group
@@ -275,7 +275,7 @@ jobs:
     # callers. A no-op here (if job-level were ever ignored in a called
     # workflow) degrades to today's behaviour rather than breaking publishing.
     concurrency:
-      group: golang-cross-publish-${{ github.ref }}
+      group: golang-cross-publish-tools-${{ github.ref }}-${{ matrix.gover }}-${{ matrix.codename }}
       cancel-in-progress: false
     strategy:
       # One leg per major x codename. Without this, the first leg to fail
@@ -357,11 +357,14 @@ jobs:
             OS_CODENAME=${{ matrix.codename }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Explicit scope: the gha backend defaults every build in the repo
-          # to one `buildkit` cache object and they overwrite each other, so
-          # this job's layers were evicting the zig/release ones.
-          cache-from: type=gha,scope=tools
-          cache-to: type=gha,mode=max,scope=tools
+          # Registry cache: no 7-day TTL and outside the 10 GB Actions cache
+          # quota the gha backend shares with every other job in the repo.
+          # The legacy gha scope stays as a read fallback for one transition
+          # run; nothing new is written there.
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }}
+            type=gha,scope=tools
+          cache-to: type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }},mode=max
 
       - name: Sign the images
         # Always pushed above, so a missing digest means an action regression.
@@ -400,11 +403,15 @@ jobs:
 
   build:
     needs: [load-versions, build-tools]
-    # Same publishing lock as build-tools — see the note there.
+    # Same per-tag publishing lock as build-tools, keyed on the image this
+    # leg pushes: builder (the image name follows from it) x major x codename.
+    # The codename-less aliases still have exactly one owner leg (trixie zig),
+    # so splitting the group cannot create a last-writer-wins race on them.
     concurrency:
-      group: golang-cross-publish-${{ github.ref }}
+      group: golang-cross-publish-build-${{ github.ref }}-${{ matrix.builder }}-${{ matrix.gover }}-${{ matrix.codename }}
       cancel-in-progress: false
     strategy:
+      fail-fast: false
       matrix:
         include: ${{ fromJson(needs.load-versions.outputs.matrix) }}
 
@@ -534,13 +541,14 @@ jobs:
             OS_CODENAME=${{ matrix.codename }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # osxcross's ~30min stage-1 compile is cached in the registry (no
-          # 7-day TTL, doesn't count against the 10 GB Actions cache quota);
-          # zig layers change with every Go patch so gha cache is enough.
+          # Both builders cache in the registry (no 7-day TTL, doesn't count
+          # against the 10 GB Actions cache quota). The cache ref is per
+          # builder x codename but shared across majors: layer identity below
+          # the FROM-tools layer no longer depends on the Go patch.
           cache-from: |
-            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha,scope=zig' }}
+            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) }}
           cache-to: |
-            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || 'type=gha,mode=max,scope=zig' }}
+            ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1},mode=max', steps.get_repo_owner.outputs.repo_owner, matrix.codename) }}
 
       - name: Sign the images
         if: inputs.push_images != false
