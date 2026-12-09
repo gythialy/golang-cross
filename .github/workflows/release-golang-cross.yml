@@ -1,17 +1,7 @@
 name: release golang-cross
 
-# Publishing is owned by the vX.Y.Z-N release tag, and nothing else. Every
-# published image is therefore signed with a cosign identity of
-# `<workflow>@refs/tags/vX.Y.Z-N`, which is what downstreams pin.
-#
-# There used to be a `push: branches: [main]` trigger that published on merge.
-# It made the same image tag get built up to three times per bump (merge, then
-# the vX.Y.Z release, then the vX.Y.Z-N release); because the build is not
-# reproducible each pass pushed a different digest, so the tag moved and the
-# previous digest was left published-but-untagged with a stale signature. Worse,
-# a bump that never got a release (1.25.14, 1.26.7, 1.27.0) ended up with its
-# only signature reading `@refs/heads/main`, which no downstream can pin to a
-# version. Dispatch from the tag ref for a manual re-release.
+# Publishing is owned by the vX.Y.Z-N release tag: every image is signed
+# <workflow>@refs/tags/vX.Y.Z-N, which is what downstreams pin. Dispatch from the tag.
 on:
   workflow_dispatch:
     inputs:
@@ -28,11 +18,8 @@ on:
     types:
       - created
 
-# One publish at a time per release tag, and never cancel one in flight: a
-# half-pushed manifest can leave a tag pointing at nothing, and two concurrent
-# runs for the same tag would race to push the same image tags — the digest
-# orphaning this workflow was restructured to prevent. Grouped by ref, so
-# releasing v1.26.8-0 and v1.27.1-0 in parallel still works.
+# One publish at a time per tag, never cancelled: a half-pushed manifest can
+# leave a tag pointing at nothing. Grouped by ref, so different tags run in parallel.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -67,14 +54,8 @@ jobs:
           INPUT_VERSIONS: ${{ inputs.versions }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          # Everything this job publishes is signed with the identity of the ref
-          # it runs on, so refuse to publish from a branch: that is how the
-          # `@refs/heads/main` signatures got created. A manual re-release
-          # dispatches against the tag (`gh workflow run ... --ref v1.27.1-0`).
-          # gh workflow run takes a workflow name, id or *file name* -- not the
-          # owner/repo/.github/workflows/... path that GITHUB_WORKFLOW_REF
-          # holds -- so reduce it to the basename or the hints below are
-          # uncopyable.
+          # Everything is signed with this ref's identity, so refuse a branch.
+          # gh workflow run takes a name/file name, hence the basename for the hint.
           WF="${GITHUB_WORKFLOW_REF%%@*}"; WF="${WF##*/}"
 
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
@@ -84,35 +65,14 @@ jobs:
             exit 1
           fi
 
-          # Priority: dispatch input > release tag > Pending releases in the
-          # latest merged auto-release PR body.
           VERSIONS="$INPUT_VERSIONS"
 
-          # Every bump publishes TWO releases on the same commit — vX.Y.Z and
-          # vX.Y.Z-N — and both fire `release: created`. Building on both ran the
-          # whole matrix twice and, because the rebuild is not reproducible, left
-          # the image tag pointing at the second run's digest while the first
-          # run's (differently signed) digest stayed published but untagged.
-          # Anyone pinning a digest between the two releases got that orphan,
-          # whose cosign cert reads @refs/tags/vX.Y.Z. Only the build-revision
-          # tag releases, so the signing identity is always @refs/tags/vX.Y.Z-N.
-          #
-          # N is the image BUILD REVISION: the same Go version rebuilt, e.g.
-          # after a tool bump. It is threaded through every image tag, so
-          # v1.27.1-1 publishes v1.27.1-1-trixie-zig plus the v1.27.1-1 alias,
-          # which is how v1.17.5-4, v1.20.5-1 and 24 other historical tags were
-          # published. An earlier revision of this workflow hard-coded -0 and
-          # rejected any other N, which regressed that and broke the v1.27.1-1
-          # release.
-          # The revision must be canonical: -0 and -00 would otherwise be two
-          # distinct image tags for the same build revision.
+          # Both vX.Y.Z and vX.Y.Z-N release on one commit; only the revision tag
+          # releases, so the identity is @refs/tags/vX.Y.Z-N. N must be canonical (-00 is not).
           TAG="${GITHUB_REF_NAME#v}"
           if ! printf '%s' "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-(0|[1-9][0-9]*)$'; then
-            # Quiet skip only for `release: created`, where a bare vX.Y.Z is the
-            # expected companion release and failing would make every bump red.
-            # A workflow_dispatch is someone explicitly asking for a release, so
-            # a green no-op would tell them it worked when nothing shipped --
-            # fail instead, even if they passed inputs.versions.
+            # A bare vX.Y.Z is the expected companion release, so skip quietly
+            # there; a dispatch is explicit, so fail instead of a green no-op.
             if [ "$EVENT_NAME" = "release" ]; then
               echo "Ref ${GITHUB_REF_NAME} is not a build-revision tag (expected vX.Y.Z-N); nothing to release"
               echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -125,30 +85,22 @@ jobs:
             exit 1
           fi
 
-          TAG_VERSION="${TAG%-*}"           # X.Y.Z
-          REVISION="${TAG##*-}"             # N
-          TAG_MAJOR="${TAG_VERSION%.*}"     # X.Y
+          TAG_VERSION="${TAG%-*}"
+          REVISION="${TAG##*-}"
+          TAG_MAJOR="${TAG_VERSION%.*}"
 
-          # The ref is always a tag here (guard above), and a tag names exactly
-          # one major.
           if [ -z "$VERSIONS" ]; then
             echo "Release ref: ${GITHUB_REF_NAME} (major.minor: ${TAG_MAJOR}, revision: ${REVISION})"
             VERSIONS="$TAG_MAJOR"
           fi
 
-          # Tolerate whitespace in the dispatch input ("1.24, 1.25"): the
-          # matrix jq splits on bare commas, so a stray space would leave a
-          # valid major silently unmatched.
+          # Strip spaces: the matrix jq splits on bare commas.
           VERSIONS="${VERSIONS// /}"
 
           echo "Versions to release: ${VERSIONS}"
 
-          # These guards run on the normalized list, not on the raw input.
-
-          # The images this run publishes are signed @refs/tags/vX.Y.Z-N, so the
-          # version the ref names has to be one of the versions actually built.
-          # Otherwise `--ref v1.27.1-0 -f versions=1.26` publishes 1.26 images
-          # carrying a 1.27.1 identity, and nothing the ref names is built.
+          # Images are signed @refs/tags/vX.Y.Z-N, so the ref's version must be one
+          # of the versions built, or nothing the ref names is built.
           case ",${VERSIONS}," in
             *",${TAG_MAJOR},"*) ;;
             *)
@@ -160,10 +112,8 @@ jobs:
               ;;
           esac
 
-          # A non-zero revision is a property of one version's images, so it
-          # cannot be stamped onto the other majors in a multi-version run.
-          # Those are fresh bumps at revision 0 by definition -- the
-          # Pending-releases path after an auto-release PR merges.
+          # A non-zero revision belongs to one version, not the other majors of
+          # a multi-version run.
           if [ "$REVISION" != "0" ] && [ "$VERSIONS" != "$TAG_MAJOR" ]; then
             echo "Ref ${GITHUB_REF_NAME} carries build revision ${REVISION}, which applies" >&2
             echo "only to ${TAG_MAJOR}, but this run would release: ${VERSIONS}." >&2
@@ -172,12 +122,8 @@ jobs:
             exit 1
           fi
 
-          # Pinning by tag only works if the tag's version is the one that gets
-          # built. versions.json is the source of the Go version, so a ref naming
-          # a different one -- tag cut before the manifest was bumped, or after
-          # it moved on -- must fail rather than publish vX.Y.Z-N images built
-          # from some other X.Y.Z. TAG_MAJOR is guaranteed present by the
-          # membership check above, so this now runs on every path.
+          # Pinning by tag only works if the tag's version is what gets built;
+          # versions.json is the source of the Go version, so a moved manifest must fail.
           MANIFEST_VERSION=$(jq -r --arg m "$TAG_MAJOR" '.releases[$m].version // empty' versions.json)
           if [ -n "$MANIFEST_VERSION" ] && [ "${MANIFEST_VERSION#go}" != "$TAG_VERSION" ]; then
             echo "Ref ${GITHUB_REF_NAME} names Go ${TAG_VERSION}, but versions.json has" >&2
@@ -187,10 +133,7 @@ jobs:
           fi
           echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
 
-          # Fail loudly when a requested major has no versions.json entry.
-          # The matrix jq silently drops unknown majors, so a stale Pending
-          # list (or a typo in the dispatch input) would otherwise skip that
-          # version's images forever while the workflow stays green.
+          # The matrix jq drops unknown majors silently, so fail on them here.
           MISSING=""
           for m in $(echo "$VERSIONS" | tr ',' '\n'); do
             jq -e --arg m "$m" '.releases[$m]' versions.json >/dev/null 2>&1 || MISSING="${MISSING}${m},"
@@ -211,24 +154,19 @@ jobs:
                  builder: $b, codename: $c}]' versions.json)
 
           if [[ "$MATRIX" == "[]" || -z "$MATRIX" ]]; then
-            # Defensive: the per-major check above should make this
-            # unreachable, but never build an empty matrix.
+            # Defensive: never build an empty matrix.
             echo "No version entries in versions.json for: ${VERSIONS}"
             exit 1
           fi
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
-          # osxcross-only matrix for the release job (zig is self-contained and
-          # built by builder.yml's build job, so it needs no main-image build).
+          # zig is self-contained and built by builder.yml, so only osxcross needs a main-image build.
           MATRIX_OSXCROSS=$(echo "$MATRIX" | jq -c '[.[] | select(.builder == "osxcross")]')
           echo "matrix_osxcross=${MATRIX_OSXCROSS}" >> "$GITHUB_OUTPUT"
           echo "versions=${VERSIONS}" >> "$GITHUB_OUTPUT"
           echo "latest_major=$(jq -r '.supported[-1]' versions.json)" >> "$GITHUB_OUTPUT"
 
-          # The build is not reproducible, so re-running a complete release
-          # replaces every digest and orphans the previous ones. Skip only when
-          # the full expected set exists; a partial release still reruns
-          # everything. force=true is the escape hatch for a deliberate rebuild,
-          # and an unreadable registry aborts rather than rebuilding blindly.
+          # Not reproducible, so a re-run replaces digests and orphans the old
+          # ones: skip only when the full expected set exists. force=true overrides.
           if [ "${FORCE}" != "true" ]; then
             MISSING=""
             for m in $(echo "${VERSIONS}" | tr ',' ' '); do
@@ -247,34 +185,27 @@ jobs:
             printf '%s' "$MISSING"
           fi
 
-          # Written exactly once, and only here: the skip=true paths above all
-          # exit immediately. Emitting the key twice leaves which value wins up
-          # to the runner's parser.
+          # Written once: the skip=true paths exit above, and a duplicate key
+          # leaves the winner up to the runner's parser.
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
           echo "Matrix: ${MATRIX}"
 
   build-builder:
-    # A reusable workflow cannot elevate beyond its caller, so this has to
-    # cover everything builder.yml's own jobs request -- including
-    # id-token: write, without which their `cosign sign` fails at runtime.
+    # A reusable workflow cannot elevate beyond its caller: cover everything
+    # builder.yml's jobs request, including id-token for cosign.
     permissions:
       contents: read
-      packages: write  # write: builder.yml publishes the base images the main image builds FROM
-      id-token: write  # write: keyless cosign signing inside builder.yml
+      packages: write
+      id-token: write
 
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
-    # Publish the builder images the PR stage built locally: the main-image
-    # FROM below needs them in the registry.
+    # The main-image FROM below needs these in the registry.
     uses: ./.github/workflows/builder.yml
     with:
-      # Build from the ref that triggered this release, NOT from main. These
-      # images are signed with an identity of @refs/tags/vX.Y.Z-N, so building
-      # them from main would attest a tag while shipping whatever main happens
-      # to hold — and main moves the moment any other PR merges between the
-      # bump landing and the release being cut. The `release` job below already
-      # checks out the triggering ref; this makes build-builder agree with it.
+      # Build from the triggering ref, not main: these images are signed
+      # @refs/tags/vX.Y.Z-N, and main moves between the bump and the release.
       ref: ${{ github.ref }}
       version: ${{ needs.resolve.outputs.versions }}
       revision: ${{ needs.resolve.outputs.revision }}
@@ -284,15 +215,10 @@ jobs:
 
   release:
     needs: [resolve, build-builder]
-    # Only the osxcross main image builds here (zig is self-contained and
-    # already published by builder.yml); skip when this release has none.
+    # Only the osxcross main image builds here; skip when this release has none.
     if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.matrix_osxcross != '[]'
-    # Per-tag publishing lock, keyed on the main-image tag this leg pushes
-    # (major x codename), matching builder.yml's split: two runs for the same
-    # tag still serialize, independent legs build in parallel. A workflow-level
-    # group would not do for the cross-workflow half — builder.yml's own
-    # dispatch path is a different workflow — but no other workflow pushes the
-    # main image, so the per-leg group is the whole exclusion needed.
+    # Per-tag lock keyed on the main-image tag this leg pushes, matching
+    # builder.yml's split. No other workflow pushes the main image.
     concurrency:
       group: golang-cross-publish-main-${{ github.ref }}-${{ matrix.major }}-${{ matrix.codename }}
       cancel-in-progress: false
@@ -301,8 +227,8 @@ jobs:
         include: ${{ fromJson(needs.resolve.outputs.matrix_osxcross) }}
 
     permissions:
-      id-token: write  # write: keyless cosign signing of the published main image
-      packages: write  # write: pushes ghcr.io/<owner>/golang-cross
+      id-token: write
+      packages: write
       contents: read
 
     runs-on: ubuntu-latest
@@ -333,7 +259,6 @@ jobs:
           GO_VERSION="$MATRIX_VERSION"
           echo "go_version_bare=${GO_VERSION#go}" >> "$GITHUB_OUTPUT"
           echo "builder_tag=v${GO_VERSION#go}-${REVISION}" >> "$GITHUB_OUTPUT"
-          # Only the osxcross main image builds here, so the Dockerfile is fixed.
           echo "dockerfile=Dockerfile" >> "$GITHUB_OUTPUT"
 
       - name: Build-input fingerprint
@@ -347,10 +272,8 @@ jobs:
           images: ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross
           labels: |
             io.gythialy.build-fingerprint=${{ steps.fingerprint.outputs.value }}
-          # Codename-less `{major}` alias: trixie owns it, for the same reason as
-          # in builder.yml — emitted by both codename legs it was a last-writer-
-          # wins race (#482). The `{major}-{codename}` float keeps the other leg
-          # addressable, matching the builder image.
+          # Codename-less {major} alias: trixie owns it, or both codename legs
+          # race it (#482). The {major}-{codename} float keeps the other addressable.
           tags: |
             type=raw,value=v${{ steps.params.outputs.go_version_bare }}-${{ needs.resolve.outputs.revision }}-${{ matrix.codename }}
             type=raw,value=${{ matrix.major }},enable=${{ matrix.codename == 'trixie' }}
@@ -368,7 +291,6 @@ jobs:
         env:
           GO_BARE: ${{ steps.params.outputs.go_version_bare }}
         run: |
-          # The osxcross Dockerfile takes BUILDER_TAG + OS_CODENAME only;
           # Go comes preinstalled in the golang-cross-builder base image.
           echo "go_arg=${GO_BARE}" >> "$GITHUB_OUTPUT"
 
@@ -379,23 +301,16 @@ jobs:
           context: .
           file: ${{ steps.params.outputs.dockerfile }}
           push: true
-          # Deliberately NOT `load: true`: loading the build into the daemon as
-          # well makes `steps.buildpush.outputs.digest` the local platform
-          # manifest while the pushed tag resolves to the index wrapping it, so
-          # the sign step signs a digest the tag does not point at and
-          # `cosign verify <tag>` finds nothing. That happened to v1.24.13-0's
-          # osxcross images; the smoke test below pulls from the registry, so
-          # nothing needs the image in the daemon.
+          # Deliberately NOT load: true -- the step digest would then be the local
+          # manifest while the tag resolves to the index, so we would sign the wrong digest.
           build-args: |
             OS_CODENAME=${{ matrix.codename }}
             GO_VERSION=${{ steps.args.outputs.go_arg }}
             BUILDER_TAG=${{ steps.params.outputs.builder_tag }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Registry cache, shared with builder.yml's osxcross legs: this job
-          # builds Dockerfile FROM that builder, so its layers are exactly
-          # what that cache holds. Written back under a main-specific ref so
-          # the two writers never overwrite each other's cache object.
+          # Registry cache shared with builder.yml's osxcross legs (this builds
+          # FROM that builder); written under a main-specific ref so writers do not collide.
           cache-from: |
             type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-main-${{ matrix.codename }}
             type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross:buildcache-osxcross-${{ matrix.codename }}
@@ -411,10 +326,7 @@ jobs:
           echo "signing ghcr.io/${REPO_OWNER}/golang-cross@${DIGEST}"
           cosign sign --yes "ghcr.io/${REPO_OWNER}/golang-cross@${DIGEST}"
 
-          # Verify by TAG, not by the digest just signed: the digest only proves
-          # *something* was signed, while the tag is what downstreams resolve and
-          # what has to carry the signature. This assertion is what would have
-          # caught the `load: true` mix-up above.
+          # Verify by tag, not the digest just signed: the tag is what downstreams resolve.
           TAG="v${GO_BARE}-${REVISION}-${OS_CODENAME}"
           echo "verifying ghcr.io/${REPO_OWNER}/golang-cross:${TAG}"
           cosign verify "ghcr.io/${REPO_OWNER}/golang-cross:${TAG}" \
@@ -428,8 +340,7 @@ jobs:
           REVISION: ${{ needs.resolve.outputs.revision }}
           OS_CODENAME: ${{ matrix.codename }}
 
-      # Smoke-test the published osxcross image against the sqlite example.
-      # (zig is smoke-tested in builder.yml's build job during PR verification.)
+      # zig is smoke-tested in builder.yml; only osxcross is published here.
       - name: Test sqlite-example (cgo cross-compile smoke)
         if: matrix.codename == 'trixie'
         env:

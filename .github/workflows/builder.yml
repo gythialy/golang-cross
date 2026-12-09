@@ -1,11 +1,7 @@
 name: Build golang-cross-builder
 
-# Deliberately no `concurrency:` here. This is a reusable workflow invoked by
-# both auto-release-go.yml (PR-stage, push_images: false) and
-# release-golang-cross.yml (publishing). `github.workflow` inside a called
-# workflow resolves to the CALLER's name, so a group here would either
-# duplicate the caller's own concurrency group or serialize two unrelated
-# callers behind each other. Each caller sets its own group instead.
+# No workflow-level concurrency: in a called workflow github.workflow is the
+# CALLER's name, so each caller sets its own group.
 on:  # zizmor: ignore[concurrency-limits]
   workflow_dispatch:
     inputs:
@@ -29,9 +25,8 @@ on:  # zizmor: ignore[concurrency-limits]
       push_images:
         description: Push built images to the registry (default true; false = build locally for smoke-test only).
         type: boolean
-        # Explicit: GitHub defaults an unset boolean input to false, so the
-        # documented "dispatch against the tag to republish" recovery command
-        # was a green no-op that pushed nothing.
+        # Explicit: GitHub defaults an unset boolean input to false, which
+        # turned the documented republish dispatch into a no-op.
         default: true
         required: false
       revision:
@@ -60,9 +55,8 @@ on:  # zizmor: ignore[concurrency-limits]
       push_images:
         description: Push built images to the registry (default true; false = build locally for smoke-test only).
         type: boolean
-        # Explicit: GitHub defaults an unset boolean input to false, so the
-        # documented "dispatch against the tag to republish" recovery command
-        # was a green no-op that pushed nothing.
+        # Explicit: GitHub defaults an unset boolean input to false, which
+        # turned the documented republish dispatch into a no-op.
         default: true
         required: false
       revision:
@@ -87,17 +81,8 @@ jobs:
       latest_major: ${{ steps.latest.outputs.major }}
       revision: ${{ steps.scope.outputs.revision }}
     steps:
-      # Publishing is owned by the vX.Y.Z-N release tag. release-golang-cross.yml
-      # refuses to run from a branch for that reason, but this workflow is
-      # independently dispatchable AND publishes and signs, so without the same
-      # rule here the invariant is only half enforced: a dispatch from main
-      # would publish images signed @refs/heads/main, which is exactly the
-      # identity that made 1.25.14 / 1.26.7 / 1.27.0 unpinnable.
-      #
-      # The condition mirrors the `push:` expression on the build step below,
-      # so the guard and the actual push can never disagree. push_images: false
-      # is the PR-stage build and stays allowed from a branch: it publishes
-      # none of the images consumers pin.
+      # Publishing is owned by the vX.Y.Z-N tag: a branch ref would sign images
+      # @refs/heads/main, which nothing can pin. push_images: false (PR stage) is exempt.
       - name: Refuse to publish from a non-tag ref
         if: inputs.push_images != false && github.ref_type != 'tag'
         run: |
@@ -107,12 +92,8 @@ jobs:
           echo "  gh workflow run builder.yml --ref vX.Y.Z-N" >&2
           exit 1
 
-      # All three jobs check out `inputs.ref || github.ref`, so a dispatch like
-      # `--ref v1.27.1-1 -f ref=main` would build main's tree while tagging and
-      # signing it as v1.27.1-1 -- the same content-vs-identity split that
-      # `ref: main` caused in release-golang-cross.yml before #473, reachable
-      # here through the `ref` input instead. On a publishing run the triggering
-      # tag is the only permitted source.
+      # --ref v1.27.1-1 -f ref=main would build main's tree but tag and sign it
+      # as v1.27.1-1; on a publishing run the triggering tag is the only source.
       - name: Refuse a ref input that disagrees with the tag
         if: inputs.push_images != false && inputs.ref != ''
         env:
@@ -134,17 +115,8 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
-      # On a publishing run the ref is the authority for BOTH the build revision
-      # and which version it applies to. `inputs.revision` has no default, so a
-      # dispatch that follows the message above -- `gh workflow run builder.yml
-      # --ref v1.27.1-1` -- would otherwise resolve to revision 0 and republish
-      # EVERY major's -0 tags, the codename-less aliases and `latest`, all
-      # signed @refs/tags/v1.27.1-1: the orphaned-digest / unpinnable-identity
-      # class this scheme exists to close, reachable from our own error message.
-      # Deriving from the ref makes that message correct rather than a trap.
-      #
-      # Not applied when push_images is false: the pre-merge build publishes
-      # none of the images consumers pin and legitimately runs from a branch.
+      # On a publishing run the ref owns revision and version scope: inputs.revision
+      # has no default, so the documented republish dispatch would otherwise hit -0.
       - name: Resolve build revision and version scope
         id: scope
         env:
@@ -153,8 +125,7 @@ jobs:
           PUBLISHING: ${{ inputs.push_images != false }}
         run: |
           REVISION="$INPUT_REVISION"
-          # The matrix jq splits on bare commas, so a stray space would leave a
-          # valid major silently unmatched.
+          # The matrix jq splits on bare commas; a stray space leaves a major unmatched.
           VERSION="${INPUT_VERSION// /}"
 
           if [ "$PUBLISHING" = "true" ]; then
@@ -165,9 +136,9 @@ jobs:
               echo "naming a ref that no published version corresponds to." >&2
               exit 1
             fi
-            TAG_VERSION="${TAG%-*}"                      # X.Y.Z
-            TAG_REVISION="${TAG##*-}"                    # N
-            TAG_MAJOR="${TAG_VERSION%.*}"                # X.Y
+            TAG_VERSION="${TAG%-*}"
+            TAG_REVISION="${TAG##*-}"
+            TAG_MAJOR="${TAG_VERSION%.*}"
 
             if [ -n "$REVISION" ] && [ "$REVISION" != "$TAG_REVISION" ]; then
               echo "The revision input (${REVISION}) disagrees with the ref" >&2
@@ -177,8 +148,7 @@ jobs:
             fi
             REVISION="$TAG_REVISION"
 
-            # A non-zero revision is a property of one version's images, so it
-            # must not be stamped onto the other majors of an unfiltered run.
+            # A non-zero revision belongs to one version, not every major of an unfiltered run.
             if [ "$TAG_REVISION" != "0" ]; then
               if [ -z "$VERSION" ]; then
                 VERSION="$TAG_MAJOR"
@@ -189,11 +159,8 @@ jobs:
                 exit 1
               fi
             fi
-            # Pinning by tag only works if the tag's version is the one that
-            # gets built. release-golang-cross.yml checks this, but the
-            # standalone publishing path did not: a hand-cut v1.27.1-1 pointing
-            # at a commit whose manifest still says go1.27.0 would publish
-            # v1.27.0-1-* matrix tags under the v1.27.1-1 identity.
+            # Pinning by tag only works if the tag's version is what gets built;
+            # a tag pointing at another manifest version publishes mislabelled tags.
             MANIFEST_VERSION=$(jq -r --arg m "$TAG_MAJOR" '.releases[$m].version // empty' versions.json)
             if [ -z "$MANIFEST_VERSION" ]; then
               echo "Ref ${GITHUB_REF_NAME} names ${TAG_MAJOR}, which has no entry in" >&2
@@ -213,9 +180,8 @@ jobs:
           fi
 
           REVISION="${REVISION:-0}"
-          # Exact, deliberately not `grep -E '^[0-9]+$'`: grep matches per LINE,
-          # so a multi-line value passes and injects a second entry into the
-          # metadata-action tag list.
+          # Exact, not grep: grep matches per line, so a multi-line value would
+          # inject a second entry into the metadata-action tag list.
           case "$REVISION" in
             ''|*[!0-9]*|0?*)
               echo "revision must be a canonical non-negative integer (no leading" >&2
@@ -233,24 +199,20 @@ jobs:
           VERSION: ${{ steps.scope.outputs.version }}
           PUSH_IMAGES: ${{ inputs.push_images }}
         run: |
-          # Each version x codename x builder; the comma-separated version
-          # input scopes the build, matrix_tools dedupes to version x codename
-          # for the shared tools image.
           if [ -n "$VERSION" ]; then
             MATRIX=$(jq -c --arg v "$VERSION" '[.releases | to_entries[] | .key as $m | select(($v | split(",")) | index($m)) | .value as $v2 | $v2.codenames[] as $c | $v2.builders[] as $b | {gover: $m, go_version: $v2.version, codename: $c, builder: $b}]' versions.json)
           else
             MATRIX=$(jq -c '[.releases | to_entries[] | .key as $m | .value as $v | $v.codenames[] as $c | $v.builders[] as $b | {gover: $m, go_version: $v.version, codename: $c, builder: $b}]' versions.json)
           fi
           MATRIX_TOOLS=$(echo "$MATRIX" | jq -c '[.[] | {gover, go_version, codename}] | unique')
-          # One leg per arch: arm64 runs natively instead of under QEMU.
-          # osxcross is amd64-only; a local --load build is a single image.
+          # One leg per arch: arm64 runs natively; osxcross and --load builds are amd64-only.
           if [ "$PUSH_IMAGES" = "false" ]; then
             ARCHES='["amd64"]'
           else
             ARCHES='["amd64","arm64"]'
           fi
           MATRIX=$(echo "$MATRIX" | jq -c --argjson arches "$ARCHES" '[.[] | . as $e | (if $e.builder == "zig" then $arches else ["amd64"] end)[] as $a | $e + {arch: $a}]')
-          # tools is always both arches: it is pushed even in the PR stage.
+          # tools is pushed even in the PR stage, so it always gets both arches.
           MATRIX_TOOLS=$(echo "$MATRIX_TOOLS" | jq -c '[.[] | . + {arch: "amd64"}, . + {arch: "arm64"}]')
           MATRIX_TOOLS_ASSEMBLE=$(echo "$MATRIX_TOOLS" | jq -c '[.[] | {gover, go_version, codename}] | unique')
           MATRIX_ASSEMBLE=$(echo "$MATRIX" | jq -c '[.[] | select(.builder == "zig") | {gover, go_version, codename, builder}] | unique')
@@ -273,30 +235,18 @@ jobs:
             echo "major=$(jq -r '.supported[-1]' versions.json)" >> "$GITHUB_OUTPUT"
           fi
 
-  # Build the shared golang-cross-tools base image (golang + release tools).
-  # It is the FROM base of both the osxcross builder and the zig image, so it
-  # is always pushed — even in PR smoke-test mode — because the build job
-  # below pulls it from the registry: buildx container driver cannot see an
-  # image that was only --load'ed into the local daemon of another job.
+  # Shared tools base, FROM for both builders, so always pushed -- the build job
+  # pulls it from the registry and cannot see another job's --load'ed image.
   build-tools:
     needs: load-versions
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    # Exclusive per published tag, so same-tag runs serialize but legs run in parallel.
-    #
-    # Job-level, not workflow-level: this file is also `workflow_call`ed, where
-    # `github.workflow` resolves to the CALLER's name and a workflow-level group
-    # would both collide with the caller's own group and serialize unrelated
-    # callers. A no-op here (if job-level were ever ignored in a called
-    # workflow) degrades to today's behaviour rather than breaking publishing.
+    # Job-level: a workflow-level group would collide with the caller's own.
     concurrency:
       group: golang-cross-publish-tools-${{ github.ref }}-${{ matrix.gover }}-${{ matrix.codename }}-${{ matrix.arch }}
       cancel-in-progress: false
     strategy:
-      # One leg per major x codename. Without this, the first leg to fail
-      # cancels the rest and the run only shows one red job — v1.26.12-0 lost
-      # its bookworm leg that way when trixie's base image was not on Docker
-      # Hub yet, hiding that bookworm (which WAS published) never got built.
-      # Every leg is independent and pushed separately, so let them all report.
+      # Every leg is independent and pushed separately; a cancelled one hides
+      # whether it had been built.
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.load-versions.outputs.matrix_tools) }}
@@ -304,8 +254,8 @@ jobs:
     continue-on-error: false
 
     permissions:
-      id-token: write  # write: keyless cosign signing of the tools base image
-      packages: write  # write: pushes ghcr.io/<owner>/golang-cross-tools
+      id-token: write
+      packages: write
       contents: read
 
     steps:
@@ -330,13 +280,12 @@ jobs:
         env:
           GO_VERSION: ${{ matrix.go_version }}
         run: |
-          # Docker Hub tags carry the bare version (1.26.6), versions.json the
-          # prefixed one (go1.26.6).
+          # Docker Hub tags are bare (1.26.6); versions.json is prefixed (go1.26.6).
           GO_BARE="${GO_VERSION#go}"
           echo "go_bare=${GO_BARE}" >> "$GITHUB_OUTPUT"
 
-      # Recorded on the image so a later run can tell whether the inputs changed
-      # without rebuilding. Same script the drift check reads back.
+      # Stamped on the image so a later run can tell whether the inputs changed
+      # without rebuilding.
       - name: Build-input fingerprint
         id: fingerprint
         run: echo "value=$(bash scripts/build-fingerprint.sh tools)" >> "$GITHUB_OUTPUT"
@@ -373,9 +322,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Registry cache: no 7-day TTL and outside the 10 GB Actions cache
-          # quota the gha backend shares with every other job in the repo.
-          # The legacy gha scope stays as a read fallback for one transition
-          # run; nothing new is written there.
+          # quota. The gha scope is a read fallback only.
           cache-from: |
             type=registry,ref=ghcr.io/${{ steps.get_repo_owner.outputs.repo_owner }}/golang-cross-tools:buildcache-tools-${{ matrix.codename }}-${{ matrix.arch }}
             type=gha,scope=tools
@@ -399,7 +346,6 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
 
-  # Joins the per-arch digests into the tagged manifest list and signs it.
   assemble-tools:
     needs: [load-versions, build-tools]
     runs-on: ubuntu-latest
@@ -412,8 +358,8 @@ jobs:
         include: ${{ fromJson(needs.load-versions.outputs.matrix_tools_assemble) }}
 
     permissions:
-      id-token: write  # write: keyless cosign signing of the tools manifest list
-      packages: write  # write: creates the tools tags
+      id-token: write
+      packages: write
       contents: read
 
     steps:
@@ -474,20 +420,16 @@ jobs:
           DIGEST=$(docker buildx imagetools inspect "$REF" | sed -n 's/^Digest: *//p')
           [ -n "$DIGEST" ] || { echo "no digest for ${REF}" >&2; exit 1; }
           cosign sign --yes "${REF}@${DIGEST}"
-          # Verify by TAG, not digest: the tag is what consumers resolve, so it
-          # is what has to be proven signed (see the note in
-          # release-golang-cross.yml). Identity names builder.yml because a
-          # reusable workflow's certificate names the called workflow.
+          # Verify by tag, not digest: the tag is what consumers resolve. Identity
+          # names builder.yml, the called workflow, not the caller.
           cosign verify "$REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/builder.yml@${GITHUB_REF}"
 
   build:
     needs: [load-versions, build-tools]
-    # Same per-tag publishing lock as build-tools, keyed on the image this
-    # leg pushes: builder (the image name follows from it) x major x codename.
-    # The codename-less aliases still have exactly one owner leg (trixie zig),
-    # so splitting the group cannot create a last-writer-wins race on them.
+    # Per-tag lock keyed on what this leg pushes; codename-less aliases have a
+    # single owner leg (trixie zig), so splitting the group cannot race them.
     concurrency:
       group: golang-cross-publish-build-${{ github.ref }}-${{ matrix.builder }}-${{ matrix.gover }}-${{ matrix.codename }}-${{ matrix.arch }}
       cancel-in-progress: false
@@ -500,8 +442,8 @@ jobs:
     continue-on-error: false
 
     permissions:
-      id-token: write  # write: keyless cosign signing of the builder/zig images
-      packages: write  # write: pushes golang-cross / golang-cross-builder (skipped when push_images is false, but the grant has to cover the pushing case)
+      id-token: write
+      packages: write
       contents: read
 
     env:
@@ -542,32 +484,8 @@ jobs:
             echo "tag_suffix=" >> "$GITHUB_OUTPUT"
           fi
 
-      # The codename-less tag mirrors the git release tag verbatim (git
-      # v1.27.1-1 -> image v1.27.1-1), so an image can be pinned with the same
-      # string that published and signed it. Only the trixie zig build publishes
-      # it — the variant `latest` also points at — because a major can ship two
-      # codenames and two toolchains (1.24 = osxcross + zig), and the alias has
-      # to resolve to exactly one of them.
-      #
-      # The VERSION half comes from the matrix, not from GITHUB_REF_NAME: a
-      # dispatch can release several majors from a single tag ref, which names
-      # only one of them. The REVISION half comes from the caller, defaulting to
-      # 0 so the pre-merge build and a plain dispatch are unaffected;
-      # release-golang-cross.yml passes the N it parsed out of the release tag,
-      # which is what makes a hand-cut vX.Y.Z-1 publish vX.Y.Z-1 images.
-      #
-      # `latest` and the `{major}` aliases follow the most recently PUBLISHED
-      # revision, not the numerically highest: re-running an older revision
-      # moves them back. Cut the next free N instead of rebuilding an old one.
-      #
-      # The codename-less `{major}` and `{major}-zig` aliases need exactly one
-      # owning codename, like the vX.Y.Z-N alias above. They never had one:
-      # emitted by every matrix entry, they were a last-writer-wins race between
-      # the bookworm and trixie legs. Caught while releasing v1.26.9-0 and
-      # v1.27.2-0 — 1.26-zig resolved to the bookworm image while 1.27-zig
-      # resolved to trixie in the same release, and 1.26-zig had flipped from
-      # trixie to bookworm since v1.26.8-0 (#482). Trixie owns them now; the
-      # `{major}-{codename}` float keeps the other leg addressable by name.
+      # Codename-less aliases: trixie zig only (every leg raced them, #482) and they
+      # follow the last PUBLISHED revision. The version half comes from the matrix.
       - name: Build-input fingerprint
         id: fingerprint
         run: echo "value=$(bash scripts/build-fingerprint.sh '${{ matrix.gover }}' '${{ matrix.builder }}')" >> "$GITHUB_OUTPUT"
@@ -580,12 +498,8 @@ jobs:
           labels: |
             io.gythialy.build-fingerprint=${{ steps.fingerprint.outputs.value }}
           tags: |
-            # `matrix.builder == 'zig'` is not cosmetic: on the osxcross leg
-            # `steps.dockerfile.outputs.image` is golang-cross-builder, so
-            # without it a newest major that ships osxcross would move
-            # `golang-cross-builder:latest` while consumers pull
-            # `golang-cross:latest`. Only zig emits the codename-less alias on
-            # the next line, for the same reason.
+            # matrix.builder == 'zig' is not cosmetic: on the osxcross leg the
+            # image is golang-cross-builder, so latest would move on the wrong repo.
             type=raw,value=latest,enable=${{ inputs.publish_latest != false && matrix.builder == 'zig' && matrix.gover == needs.load-versions.outputs.latest_major && matrix.codename == 'trixie' }}
             type=raw,value=v${{ steps.dockerfile.outputs.go_bare }}-${{ needs.load-versions.outputs.revision }}-${{ matrix.codename }}${{ steps.dockerfile.outputs.tag_suffix }}
             type=raw,value=${{ matrix.gover }}${{ steps.dockerfile.outputs.tag_suffix }},enable=${{ matrix.codename == 'trixie' }}
@@ -605,10 +519,8 @@ jobs:
         with:
           context: .
           file: ${{ steps.dockerfile.outputs.file }}
-          # Push depends ONLY on this boolean input (default true).
-          # github.event_name inside a reusable workflow is the CALLER's
-          # trigger — conditioning on it silently disabled pushing when the
-          # release ran on push events (empty-digest cosign failure).
+          # Push depends only on this input: github.event_name here is the
+          # CALLER's trigger, and conditioning on it silently disabled pushing.
           load: ${{ inputs.push_images == false }}
           # zig pushes by digest (assemble-zig tags it); osxcross is single-arch.
           push: ${{ matrix.builder != 'zig' && inputs.push_images != false }}
@@ -622,10 +534,8 @@ jobs:
             OS_CODENAME=${{ matrix.codename }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Both builders cache in the registry (no 7-day TTL, doesn't count
-          # against the 10 GB Actions cache quota). The cache ref is per
-          # builder x codename but shared across majors: layer identity below
-          # the FROM-tools layer no longer depends on the Go patch.
+          # Registry cache: no 7-day TTL, outside the 10 GB Actions quota; per
+          # builder x codename, shared across majors since layers no longer depend on the Go patch.
           cache-from: |
             ${{ matrix.builder == 'osxcross' && format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-osxcross-{1}', steps.get_repo_owner.outputs.repo_owner, matrix.codename) || format('type=registry,ref=ghcr.io/{0}/golang-cross:buildcache-zig-{1}-{2}', steps.get_repo_owner.outputs.repo_owner, matrix.codename, matrix.arch) }}
           cache-to: |
@@ -641,9 +551,7 @@ jobs:
           echo "signing ghcr.io/${REPO_OWNER}/${IMAGE_NAME}@${DIGEST}"
           cosign sign --yes "ghcr.io/${REPO_OWNER}/${IMAGE_NAME}@${DIGEST}"
 
-          # Verify by TAG — see the equivalent block in build-tools for why the
-          # digest alone is not enough, and why the identity names builder.yml
-          # rather than the caller.
+          # Verify by tag: see build-tools. Identity names builder.yml, not the caller.
           TAG="v${GO_BARE}-${REVISION}-${OS_CODENAME}${TAG_SUFFIX}"
           echo "verifying ghcr.io/${REPO_OWNER}/${IMAGE_NAME}:${TAG}"
           cosign verify "ghcr.io/${REPO_OWNER}/${IMAGE_NAME}:${TAG}" \
@@ -679,8 +587,7 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
 
-      # PR-stage zig smoke test runs HERE: the image was --load'ed into this
-      # job's daemon and nothing was pushed, so no other job can pull it.
+      # PR-stage smoke test runs HERE: the image is only --load'ed into this job's daemon.
       - name: Smoke-test zig image (PR verification)
         if: matrix.builder == 'zig' && inputs.push_images == false && matrix.codename == 'trixie' && matrix.arch == 'amd64'
         env:
@@ -693,7 +600,6 @@ jobs:
           cd example/sqlite-example && make smoke-test IMAGE="${IMAGE}" CONFIG=.goreleaser.zig.yml
           cd ../openssl-example && make smoke-test IMAGE="${IMAGE}"
 
-  # Joins the per-arch zig digests, creates every alias tag and signs it.
   assemble-zig:
     needs: [load-versions, build]
     if: inputs.push_images != false
@@ -707,8 +613,8 @@ jobs:
         include: ${{ fromJson(needs.load-versions.outputs.matrix_assemble) }}
 
     permissions:
-      id-token: write  # write: keyless cosign signing of the zig manifest list
-      packages: write  # write: creates the zig tags
+      id-token: write
+      packages: write
       contents: read
 
     steps:

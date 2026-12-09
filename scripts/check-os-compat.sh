@@ -1,16 +1,7 @@
 #!/bin/bash
-# Verify cross-build compatibility references used by the Dockerfiles:
-#   1. golang official image tags for every (go version, os codename) in versions.json
-#   2. osx-sdk image tags referenced by Dockerfile.builder / Dockerfile.zig
-#   3. osxcross git commit (OSX_CROSS_COMMIT) still exists upstream
-#   4. zig release archive (ZIG_VERSION) still exists on ziglang.org
-#
-# Drift in any of these means a builder build will fail; this check catches it
-# so the builder matrix never builds a broken combination.
-#
-# Usage:
-#   scripts/check-os-compat.sh            # fail (exit 1) on drift
-#   scripts/check-os-compat.sh --verbose  # print per-tag status
+# Verify the cross-build references used by the Dockerfiles (golang tags, osx-sdk
+# tags, osxcross commit, zig archive); drift means a builder build will fail.
+# Usage: scripts/check-os-compat.sh [--verbose]
 
 set -euo pipefail
 
@@ -34,12 +25,8 @@ checked=0
 skipped=0
 
 check_http() {
-  # $1 = label, $2 = URL. 200/302 = OK, 404 = MISS, anything else = SKIP.
-  #
-  # 403/429/5xx are the check failing, not the reference disappearing: an
-  # unauthenticated api.github.com allows 60 requests/hour per IP and shared
-  # runner addresses exhaust it constantly, which used to be reported as drift
-  # and opened a false issue against a healthy repo.
+  # $1 = label, $2 = URL. 200/302 = OK, 404 = MISS, else SKIP: 403/429/5xx mean
+  # the check failed, not that the reference is gone.
   local label="$1" url="$2" code
   code=$(curl -s -o /dev/null -w '%{http_code}' -L \
     --retry 3 --retry-delay 2 --max-time 30 "${url}") || code=000
@@ -63,8 +50,6 @@ check_http() {
   esac
 }
 
-# --- 1. golang official image tags (Docker Hub) ---
-# e.g. go1.24.13 -> 1.24.13 -> golang:1.24.13-bookworm
 echo "== golang official images =="
 TAGS=$(jq -r '
   .releases | to_entries[] | .key as $m | .value as $v |
@@ -72,8 +57,7 @@ TAGS=$(jq -r '
   $v.codenames[] | "\($bare)-\(.)"
 ' "${VERSIONS_JSON}")
 
-# Same probe check-update.sh gates a bump on, so the two can never disagree
-# about whether a base image exists.
+# Same probe check-update.sh gates a bump on, so the two cannot disagree.
 for tag in ${TAGS}; do
   rc=0
   dockerhub_golang_image_published "${tag%-*}" "${tag##*-}" || rc=$?
@@ -94,10 +78,8 @@ for tag in ${TAGS}; do
   esac
 done
 
-# --- 2. osx-sdk image tags (ghcr.io) ---
-# Dockerfile.builder and Dockerfile.zig both FROM ghcr.io/gythialy/osx-sdk:<tag>
-# NOTE: the osx-sdk repo is private; use `docker manifest inspect` which picks
-# up the local docker login. Skipped when docker is unavailable / not logged in.
+# The osx-sdk repo is private, so use docker manifest inspect (it picks up the
+# local login); skipped when docker is unavailable.
 echo "== osx-sdk images =="
 OSK_SDK_TAGS=$(grep -h '^ARG OSK_SDK=' Dockerfile.builder Dockerfile.zig 2>/dev/null \
   | sed 's/ARG OSK_SDK=//' | sed 's/:-.*//' | sort -u)
@@ -115,15 +97,11 @@ else
   done
 fi
 
-# --- 3. osxcross git commit ---
-# OSX_CROSS_COMMIT must resolve upstream; GitHub API returns 200 for a valid commit
 echo "== osxcross commit =="
 OSX_CROSS_COMMIT=$(grep '^ARG OSX_CROSS_COMMIT=' Dockerfile.builder 2>/dev/null | sed 's/ARG OSX_CROSS_COMMIT=//' || true)
 
-# The value that actually builds is builder.yml's build-arg, not this ARG
-# default — a bump applied to only one of the two would leave this check
-# validating a commit nothing uses. Compare them and fail on disagreement
-# instead of silently checking the wrong copy.
+# What builds is builder.yml's build-arg, not this ARG default: compare both
+# and fail on disagreement rather than validate a commit nothing uses.
 WF_CROSS=$(grep -E '^[[:space:]]+OSX_CROSS_COMMIT=' .github/workflows/builder.yml 2>/dev/null |
   sed 's/.*OSX_CROSS_COMMIT=//' | tr -d ' ' | head -1 || true)
 if [[ -n "${OSX_CROSS_COMMIT}" && -n "${WF_CROSS}" && "${OSX_CROSS_COMMIT}" != "${WF_CROSS}" ]]; then
@@ -132,8 +110,7 @@ if [[ -n "${OSX_CROSS_COMMIT}" && -n "${WF_CROSS}" && "${OSX_CROSS_COMMIT}" != "
   missing=$((missing + 1))
 fi
 if [[ -n "${OSX_CROSS_COMMIT}" ]]; then
-  # GITHUB_TOKEN raises the unauthenticated 60/hour limit; without it the
-  # request is likely to 403 on a shared runner and land in SKIP.
+  # GITHUB_TOKEN raises the 60/hour limit, or a shared runner 403s into SKIP.
   api_code=$(curl -s -o /dev/null -w '%{http_code}' -L \
     --retry 3 --retry-delay 2 --max-time 30 \
     ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
@@ -155,8 +132,7 @@ if [[ -n "${OSX_CROSS_COMMIT}" ]]; then
   esac
 fi
 
-# --- 4. zig release archive ---
-# Dockerfile.zig pins ZIG_VERSION; ziglang.org periodically drops old archives
+# ziglang.org periodically drops old archives.
 echo "== zig releases =="
 ZIG_VERSION=$(grep '^ARG ZIG_VERSION=' Dockerfile.zig 2>/dev/null | sed 's/ARG ZIG_VERSION=//' || true)
 if [[ -n "${ZIG_VERSION}" ]]; then
@@ -164,13 +140,8 @@ if [[ -n "${ZIG_VERSION}" ]]; then
     "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" || true
 fi
 
-# --- 5. OSX SDK path vs osx-sdk image content ---
-# Dockerfile.zig unpacks whatever SDK the pinned osx-sdk:<OSK_SDK> image ships
-# and normalizes it to /osxcross/MacOSX.sdk (ENV OSX_SDK_PATH), so a drill-down
-# is only a problem if the image stops shipping a tarball at all. Presence is
-# the assertion; the image cannot be inspected without a local pull, and a pull
-# failure is a SKIP, not drift. The tag-to-SDK mapping itself (macos-13 ships
-# MacOSX14.sdk) is recorded in Dockerfile.zig and is not re-derived here.
+# Dockerfile.zig normalizes whatever the pinned osx-sdk image ships to
+# /osxcross/MacOSX.sdk, so only the tarball's presence is asserted.
 echo "== OSX SDK path consistency =="
 for df in Dockerfile.zig Dockerfile.builder; do
   [[ -f "${df}" ]] || continue
@@ -179,9 +150,7 @@ for df in Dockerfile.zig Dockerfile.builder; do
     echo "SKIP ${df}: no OSK_SDK"
     continue
   fi
-  # what SDK does the pinned osx-sdk image actually ship? read it from the
-  # COPY layer in `docker history` (uses the local pull cache; requires the
-  # image to have been pulled)
+  # Read the shipped SDK from the COPY layer in docker history (needs a local pull).
   SHIPPED=$(docker history "ghcr.io/gythialy/osx-sdk:${OSK_TAG}" --no-trunc \
     --format '{{.CreatedBy}}' 2>/dev/null \
     | grep -o 'MacOSX[0-9]*\.sdk\.tar\.xz' | head -1 || true)

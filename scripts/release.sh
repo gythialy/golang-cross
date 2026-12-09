@@ -1,21 +1,6 @@
 #!/usr/bin/env bash
-# Cut the GitHub release(s) that publish a Go line's images.
-#
-# Since #473 a published GitHub release on `vX.Y.Z-N` is the only thing that
-# publishes: draft releases never fire, a bare `vX.Y.Z` tag is skipped, and the
-# workflows refuse to publish from a branch ref. Cutting one by hand means
-# remembering the target commit, the revision, which majors want `--latest`, and
-# writing notes that match what will actually be pushed.
-#
-# This script does that bookkeeping and stops before the publish:
-#
-#   scripts/release.sh 1.27.2                    # dry run, current commit
-#   scripts/release.sh 1.26.9 1.27.2 --execute   # one release per major
-#   scripts/release.sh 1.27 -t origin/main       # tag a specific commit/ref
-#
-# The target defaults to the current commit (HEAD), so check out or switch to the
-# commit you mean to publish first. It refuses to tag a commit whose
-# versions.json does not pin the version being released.
+# Cut the GitHub release(s) that publish a Go line's images: one release per
+# major on vX.Y.Z-N, the only ref that publishes since #473. Dry run by default.
 #
 # Usage: release.sh <version>... [options]
 #
@@ -117,7 +102,6 @@ if [ -z "${repo_slug}" ]; then
 fi
 repo_url="https://github.com/${repo_slug}"
 
-# ---------------------------------------------------------------- target ---
 sha=$(git rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null) ||
   die "cannot resolve ${target}; fetch it first (git fetch origin)"
 short=$(git rev-parse --short "${sha}")
@@ -126,15 +110,13 @@ if [ -n "${main_sha}" ] && ! git merge-base --is-ancestor "${sha}" "${main_sha}"
   echo "warning: ${short} is not on origin/main; make sure that is intended" >&2
 fi
 
-# One tag list for every version: the remote is authoritative, the local list is
-# the fallback for a clone without a readable remote.
+# Remote tags are authoritative; local list is the fallback.
 if raw=$(git ls-remote --tags --refs origin 2>/dev/null); then
   all_tags=$(printf '%s\n' "${raw}" | sed 's#.*refs/tags/##')
 else
   all_tags=$(git tag -l)
 fi
 
-# ------------------------------------------------------------- validate ---
 declare -a majors=()
 declare -a bares=()
 for v in "${versions[@]}"; do
@@ -174,14 +156,13 @@ Tag the commit whose versions.json matches what you mean to publish."
   bares+=("${bare}")
 done
 
-# ---------------------------------------------------------------- plan ---
 newest_major=$(jq -r '.supported | sort_by(split(".") | map(tonumber)) | .[-1]' versions.json)
 
 declare -a tags=()
 declare -a notes_files=()
 declare -a latest_flags=()
 
-gen_notes() { # <notes file> <bare> <revision> <builders> <codenames> <tag> <major> <previous>
+gen_notes() {
   local out=$1 bare=$2 rev=$3 builders=$4 codenames=$5 tag=$6 major=$7 prev=$8
   local zig_tags="" osx_tags="" builder_tags="" tools_tags=""
   local c
@@ -269,9 +250,7 @@ for v in "${versions[@]}"; do
       sed -E "s/^v${escaped}-//" | sort -n | tail -1 || true)
     rev=$(( ${highest:--1} + 1 ))
   fi
-  # Canonical integer, no leading zeros — the same rule builder.yml and
-  # release-golang-cross.yml enforce. `-00` passes a bare digit check, then
-  # both publishers reject the tag and the release produces no images at all.
+  # Canonical integer: -00 passes a digit check but both publishers reject it.
   case "${rev}" in
     '' | *[!0-9]* | 0?*) die "--revision must be a non-negative integer without leading zeros, got '${rev}'" ;;
   esac
@@ -319,7 +298,6 @@ for v in "${versions[@]}"; do
   printf '\n-----------------\n\n'
 done
 
-# -------------------------------------------------------------- commands ---
 for i in "${!tags[@]}"; do
   cmd=(gh release create "${tags[${i}]}" --target "${sha}" --title "${tags[${i}]}"
     --notes-file "${notes_files[${i}]}")
@@ -345,8 +323,7 @@ for i in "${!tags[@]}"; do
     cmd+=(--latest=false)
   fi
   "${cmd[@]}"
-  # A GITHUB_TOKEN-created tag fires no `release` event, so the publish has to
-  # be dispatched explicitly. This is the same pair publish-on-merge runs.
+  # A GITHUB_TOKEN tag fires no release event, so dispatch the publish explicitly.
   gh workflow run release-golang-cross.yml --ref "${tags[${i}]}" \
     -f versions="${bares[${i}]%.*}"
 done

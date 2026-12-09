@@ -23,7 +23,6 @@ usage() {
 CURRENT_LLVM_STABLE=18
 BASE_URL="http://apt.llvm.org"
 
-# Check for required tools
 needed_binaries=(lsb_release wget add-apt-repository gpg)
 missing_binaries=()
 for binary in "${needed_binaries[@]}"; do
@@ -37,32 +36,28 @@ if [[ ${#missing_binaries[@]} -gt 0 ]] ; then
     exit 4
 fi
 
-# Set default values for commandline arguments
-# We default to the current stable branch of LLVM
 LLVM_VERSION=$CURRENT_LLVM_STABLE
 ALL=0
 DISTRO=$(lsb_release -is)
 VERSION=$(lsb_release -sr)
 UBUNTU_CODENAME=""
 CODENAME_FROM_ARGUMENTS=""
-# Obtain VERSION_CODENAME and UBUNTU_CODENAME (for Ubuntu and its derivatives)
+# VERSION_CODENAME / UBUNTU_CODENAME come from here.
 source /etc/os-release
 DISTRO=${DISTRO,,}
 case ${DISTRO} in
     debian)
-        # Debian Trixie has a workaround because of
-        # https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1038383
+        # Trixie is treated as unstable: https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1038383
         if [[ "${VERSION}" == "unstable" ]] || [[ "${VERSION}" == "testing" ]] || [[ "${VERSION_CODENAME}" == "trixie" ]]; then
             CODENAME=unstable
             LINKNAME=
         else
-            # "stable" Debian release
             CODENAME=${VERSION_CODENAME}
             LINKNAME=-${CODENAME}
         fi
         ;;
     *)
-        # ubuntu and its derivatives
+        # ubuntu and derivatives
         if [[ -n "${UBUNTU_CODENAME}" ]]; then
             CODENAME=${UBUNTU_CODENAME}
             if [[ -n "${CODENAME}" ]]; then
@@ -72,18 +67,15 @@ case ${DISTRO} in
         ;;
 esac
 
-# read optional command line arguments
 if [ "$#" -ge 1 ] && [ "${1::1}" != "-" ]; then
     if [ "$1" != "all" ]; then
         LLVM_VERSION=$1
     else
-        # special case for ./llvm.sh all
         ALL=1
     fi
     OPTIND=2
     if [ "$#" -ge 2 ]; then
       if [ "$2" == "all" ]; then
-          # Install all packages
           ALL=1
           OPTIND=3
       fi
@@ -101,7 +93,7 @@ while getopts ":hm:n:" arg; do
     n)
         CODENAME=${OPTARG}
         if [[ "${CODENAME}" == "unstable" ]]; then
-            # link name does not apply to unstable repository
+            # The link name does not apply to the unstable repository.
             LINKNAME=
         else
             LINKNAME=-${CODENAME}
@@ -136,11 +128,9 @@ fi
 
 LLVM_VERSION_STRING=${LLVM_VERSION_PATTERNS[$LLVM_VERSION]}
 
-# join the repository name
 if [[ -n "${CODENAME}" ]]; then
     REPO_NAME="deb ${BASE_URL}/${CODENAME}/  llvm-toolchain${LINKNAME}${LLVM_VERSION_STRING} main"
 
-    # check if the repository exists for the distro and version
     if ! wget -q --method=HEAD ${BASE_URL}/${CODENAME} &> /dev/null; then
         if [[ -n "${CODENAME_FROM_ARGUMENTS}" ]]; then
             echo "Specified codename '${CODENAME}' is not supported by this script."
@@ -152,23 +142,18 @@ if [[ -n "${CODENAME}" ]]; then
 fi
 
 
-# install everything
-
 if [[ ! -f /etc/apt/trusted.gpg.d/apt.llvm.org.asc ]]; then
-    # download GPG key once
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
 fi
 
 if [[ -z "`apt-key list 2> /dev/null | grep -i llvm`" ]]; then
-    # Delete the key in the old format
+    # Remove the key in the old format.
     apt-key del AF4F7421
 fi
 add-apt-repository "${REPO_NAME}" -y
 apt-get update -y
 PKG="clang-$LLVM_VERSION lldb-$LLVM_VERSION lld-$LLVM_VERSION clangd-$LLVM_VERSION"
 if [[ $ALL -eq 1 ]]; then
-    # same as in test-install.sh
-    # No worries if we have dups
     PKG="$PKG clang-tidy-$LLVM_VERSION clang-format-$LLVM_VERSION clang-tools-$LLVM_VERSION llvm-$LLVM_VERSION-dev lld-$LLVM_VERSION lldb-$LLVM_VERSION llvm-$LLVM_VERSION-tools libomp-$LLVM_VERSION-dev libc++-$LLVM_VERSION-dev libc++abi-$LLVM_VERSION-dev libclang-common-$LLVM_VERSION-dev libclang-$LLVM_VERSION-dev libclang-cpp$LLVM_VERSION-dev libunwind-$LLVM_VERSION-dev"
     if test $LLVM_VERSION -gt 14; then
         PKG="$PKG libclang-rt-$LLVM_VERSION-dev libpolly-$LLVM_VERSION-dev"

@@ -11,14 +11,12 @@ on:
         type: boolean
         default: false
 
-# Two runs would race on the same auto-release branch and force-push over each
-# other, so serialize; queue rather than cancel so a partly-committed bump is
-# never abandoned.
+# Two runs would race on the same auto-release branch; queue rather than cancel
+# so a partly-committed bump is never abandoned.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
-# Default to nothing; every job below opts in to exactly what it needs.
 permissions: {}
 
 jobs:
@@ -26,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: write  # write: commits the version bump and force-pushes the auto-release branch
+      contents: write
 
     outputs:
       go_version: ${{ steps.parse.outputs.go_version }}
@@ -48,10 +46,8 @@ jobs:
         id: check
         env:
           TOOLS_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.tools_only == true }}
-        # `tee` keeps the log for the step output. Without pipefail its status is
-        # tee's, so a script that died mid-way still reported success — and a
-        # death after the first tool bump committed a partial update with
-        # nothing in the PR saying so.
+        # pipefail keeps tee from masking the script's status -- without it a
+        # partial tool bump would report success.
         run: |
           set -o pipefail
           if [ "$TOOLS_ONLY" = "true" ]; then
@@ -77,8 +73,7 @@ jobs:
           CHECK_GO_VERSION: ${{ steps.check.outputs.go_version }}
           CHECK_GO_CHANGED: ${{ steps.check.outputs.go_changed }}
         run: |
-          # Dockerfile.tools carries tool bumps and is committed below,
-          # so the skip check must watch it too.
+          # Tools bump Dockerfile.tools too, so the skip check must watch it.
           if git diff --quiet -- Dockerfile Dockerfile.tools Dockerfile.builder Dockerfile.zig versions.json; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "No changes — nothing to do"
@@ -86,8 +81,8 @@ jobs:
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-          # Any moved major counts as a golang update; tools ride along.
-          # Manual tools-only dispatch rebuilds every supported major instead.
+          # Any moved major counts as a golang update; tools ride along. A
+          # tools-only dispatch rebuilds every supported major instead.
           UPDATED_MAJORS="$CHECK_UPDATED_MAJORS"
           if [ "$TOOLS_ONLY" = "true" ]; then
             UPDATED_MAJORS=$(jq -r '.supported | join(",")' versions.json)
@@ -107,13 +102,11 @@ jobs:
             NEW_GO="$CHECK_GO_VERSION"
             UPDATED_MAJORS="${NEW_GO#go}"; UPDATED_MAJORS="${UPDATED_MAJORS%.*}"
           fi
-          # The script's own answer, not a hardcoded "true": it is false when a
-          # bump was deferred because Docker Hub has not published the base
-          # image yet, and the tool updates must not run in that case either.
+          # The script's own answer, not a hardcoded true: a bump deferred while
+          # Docker Hub lacks the base image must not run the tool updates either.
           echo "go_changed=${CHECK_GO_CHANGED:-true}" >> "$GITHUB_OUTPUT"
           echo "updated_majors=${UPDATED_MAJORS}" >> "$GITHUB_OUTPUT"
 
-          # branch name from the highest updated major's full version
           HIGHEST_UPDATED=$(echo "$UPDATED_MAJORS" | tr ',' '\n' | sort -V | tail -1)
           UPDATED_VERSION=$(jq -r --arg m "$HIGHEST_UPDATED" '.releases[$m].version // empty' versions.json)
           if [ -z "$UPDATED_VERSION" ]; then
@@ -133,9 +126,7 @@ jobs:
             echo "publish_latest=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # Every bumped major's full version, comma-separated — the single
-          # source consumed by BOTH the bump commit message and the PR title,
-          # so a multi-major bump reads identically in both places.
+          # Every bumped major's version, shared by the commit message and the PR title.
           BUMPED=""
           for m in $(echo "$UPDATED_MAJORS" | tr ',' ' '); do
             v=$(jq -r --arg m "$m" '.releases[$m].version // empty' versions.json)
@@ -147,8 +138,8 @@ jobs:
       - name: Sync builder/zig GO_VERSION and builder tag
         if: steps.parse.outputs.skip == 'false' && steps.parse.outputs.go_changed == 'true'
         run: |
-          # Dockerfile.tools carries the newest supported major; the zig
-          # image tracks it, while osxcross keeps its own older baseline.
+          # Dockerfile.tools tracks the newest major; zig follows it, osxcross
+          # keeps its own older baseline.
           GO_VER=$(grep '^ARG GO_VERSION=' Dockerfile.tools | sed 's/ARG GO_VERSION=//')
 
           if [ -f Dockerfile.zig ]; then
@@ -158,8 +149,7 @@ jobs:
             fi
           fi
 
-          # builder image + main-image BUILDER_TAG follow the osxcross
-          # baseline, NOT the newest major.
+          # The builder image and BUILDER_TAG follow the osxcross baseline, not the newest major.
           OSXCROSS_VER=$(jq -r '[.releases | to_entries[] | select(.value.builders | index("osxcross")) | .value.version] | sort | last' versions.json)
           OSXCROSS_BARE="${OSXCROSS_VER#go}"
           if [ -n "$OSXCROSS_VER" ] && [ "$OSXCROSS_VER" != "null" ]; then
@@ -180,8 +170,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Dockerfile Dockerfile.tools Dockerfile.builder Dockerfile.zig versions.json
-          # Same value the PR title is built from (see bumped_versions above),
-          # so the commit message and the title cannot disagree.
+          # Same value as the PR title, so the two cannot disagree.
           if [ -n "$BUMPED_VERSIONS" ]; then
             git commit -m "🤖 bump go to $BUMPED_VERSIONS and tools"
           else
@@ -190,50 +179,44 @@ jobs:
           git push -f "$REMOTE_URL" "HEAD:$BRANCH"
 
   build-builder:
-    # Must cover what builder.yml's own jobs request for themselves.
+    # Must cover what builder.yml's jobs request themselves.
     permissions:
       contents: read
-      packages: write  # write: build-tools pushes the shared base image even in this PR-stage build (push_images: false only gates the final images)
-      id-token: write  # write: keyless cosign signing of that base image
+      packages: write
+      id-token: write
 
     needs: detect-and-update
     if: needs.detect-and-update.outputs.skip == 'false' && (needs.detect-and-update.outputs.go_changed == 'true' || needs.detect-and-update.outputs.branch_name == 'auto-release/tools')
-    # reuse the single builder implementation (versions.json matrix, dual builder)
-    # build only the majors that actually moved; publish_latest is true only
-    # when the newest supported major is among them
-    # push_images=false: PR stage builds locally for smoke-test, does NOT
-    # publish to the registry; the release workflow publishes after merge
+    # Reuse the single builder implementation, scoped to the majors that moved;
+    # push_images=false: PR stage builds locally, the release publishes after merge.
     uses: ./.github/workflows/builder.yml
     with:
       ref: ${{ needs.detect-and-update.outputs.branch_name }}
       version: ${{ needs.detect-and-update.outputs.updated_majors }}
       latest_major: ${{ needs.detect-and-update.outputs.latest_major }}
-      # job output strings must be coerced ('== true'), or the reusable
-      # workflow rejects them with "Unexpected value 'true'" at parse time.
+      # Job output strings must be coerced with '== true', or the reusable
+      # workflow rejects them at parse time.
       publish_latest: ${{ needs.detect-and-update.outputs.publish_latest == 'true' }}
       push_images: false
 
   create-pr:
     needs: [detect-and-update, build-builder]
-    # The PR is the human-review gate for images that already built and
-    # smoke-tested cleanly — a red build-builder means nothing to review,
-    # so no PR opens (no always(): default skip-on-failure is wanted here).
+    # The PR is the review gate for images that already built: a red
+    # build-builder means nothing to review, so no PR (no always()).
     if: needs.detect-and-update.result == 'success' && needs.build-builder.result == 'success' && needs.detect-and-update.outputs.skip == 'false'
 
     runs-on: ubuntu-latest
 
     permissions:
-      contents: read  # read-only: this job checks out but never commits or pushes
-      pull-requests: write  # write: opens/edits the auto-release PR
-      issues: write  # write: assigns the PR to its owner (assignees are an issue-level API)
+      contents: read
+      pull-requests: write
+      issues: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The auto-release branch, not the trigger ref (main on a schedule):
-          # the body has to describe the branch's synced versions.json, or a
-          # newly added major reads as "null" and bumped patches show stale
-          # versions.
+          # The auto-release branch, not the trigger ref: the body must describe
+          # the branch's synced versions.json.
           ref: ${{ needs.detect-and-update.outputs.branch_name }}
           fetch-tags: true
           persist-credentials: false
@@ -249,7 +232,7 @@ jobs:
           BRANCH: ${{ needs.detect-and-update.outputs.branch_name }}
         run: |
           # List items start at column 0: release-golang-cross.yml extracts
-          # them with grep '^- ' (indented items broke extraction, #466).
+          # them with grep '^- '.
           PENDING=""
           BUILDER_IMAGES=""
           RELEASE_TAGS=""
@@ -258,13 +241,10 @@ jobs:
               v=$(jq -r --arg m "$m" '.releases[$m].version' versions.json)
               vb="${v#go}"
               PENDING="${PENDING}$(printf '\n- %s (%s)' "$m" "$v")"
-              # Indented on purpose: these are not part of the "Pending
-              # releases" list above them, they are the tags to expect.
+              # Indented on purpose: not part of the scraped Pending list, just the tags to expect.
               RELEASE_TAGS="${RELEASE_TAGS}$(printf '\n  v%s-0' "$vb")"
-              # A major may list multiple builders (1.24 = osxcross + zig); emit
-              # one image line per builder so the release PR body stays accurate.
-              # zig majors publish the self-contained golang-cross image with a
-              # -zig suffix; osxcross majors publish the golang-cross-builder base.
+              # A major may list several builders; one image line each. zig publishes
+              # golang-cross with a -zig suffix, osxcross the golang-cross-builder base.
               for b in $(jq -r --arg m "$m" '.releases[$m].builders[]' versions.json); do
                 if [ "$b" = "zig" ]; then
                   BUILDER_IMAGES="${BUILDER_IMAGES}$(printf '\n- `ghcr.io/gythialy/golang-cross:v%s-0-bookworm-zig`\n- `ghcr.io/gythialy/golang-cross:v%s-0-trixie-zig`' "$vb" "$vb")"
@@ -275,12 +255,8 @@ jobs:
             done
           fi
 
-          # Tools-only: UPDATED_MAJORS is every supported major (a tool bump
-          # rebuilds them all), but a non-zero revision is a single-version
-          # property -- release-golang-cross.yml refuses a -N ref with several
-          # majors. So each updated major needs its OWN revision tag and
-          # release; naming only the newest would leave the others' published
-          # images carrying the old tools with nothing saying so.
+          # Tools-only rebuilds every major, but release-golang-cross.yml refuses
+          # a -N ref with several majors, so each needs its own revision tag and release.
           REVISION_TAGS=""
           if [ "$TOOLS_ONLY" = "true" ] && [ -n "$UPDATED_MAJORS" ]; then
             for m in $(echo "$UPDATED_MAJORS" | tr ',' ' '); do
@@ -290,8 +266,7 @@ jobs:
             done
           fi
 
-          # Aggregated once in detect-and-update (bumped_versions) and used
-          # verbatim by the bump commit message too. Fallback: tools-only.
+          # Aggregated in detect-and-update and reused by the commit message; fallback for tools-only.
           [ -z "$BUMPED_VERSIONS" ] && BUMPED_VERSIONS="${GO_VER}"
 
           # Body via grouped redirect — heredocs break under YAML indentation.
@@ -332,11 +307,8 @@ jobs:
             TITLE="🤖 update tool dependencies"
           fi
 
-          # Supported majors that are not properly released (#483). Deliberately
-          # a table under its own heading, not `- ` items under "Pending
-          # releases": release-golang-cross.yml scrapes that list to decide what
-          # a `-0` dispatch builds, and a line nobody released yet is not part of
-          # this run's slice — it only has to be visible to the reviewer.
+          # A table under its own heading, not `- ` items: release-golang-cross.yml
+          # scrapes that list to decide what a `-0` dispatch builds.
           drift_note=""
           drift_rc=0
           drift_table=$(bash scripts/release-drift.sh --markdown 2>/dev/null) || drift_rc=$?

@@ -1,36 +1,7 @@
 #!/usr/bin/env bash
 # Report supported Go versions in versions.json that are not properly released.
-#
-# versions.json is the source of truth for the Go patch each supported major
-# builds from, but nothing tied it to reality: a version could be bumped and
-# merged while nobody ever cut the vX.Y.Z-N release that publishes it. That is
-# how the 1.24 (go1.24.13) and 1.25 (go1.25.14) lines drifted (#483):
-#
-#   1.24.13  no images at all
-#   1.25.14  images exist, but from the push-triggered publisher that #473
-#            retired — no git tag, no release, and signed @refs/heads/main, so
-#            nobody can pin them to a version
-#
-# A release can also stop *half way*: the zig legs and the release tag can exist
-# while the osxcross legs are still building or have failed. "Some image plus a
-# tag" is therefore not enough — this checks the complete expected tag set at the
-# newest release revision, mirroring the skip guard in release-golang-cross.yml
-# (#491).
-#
-# Usage: release-drift.sh [--text|--markdown|--json]
-#
-# Status per supported major, evaluated at the newest release-tag revision N:
-#   published   every expected tag exists
-#   incomplete  the release tag exists but expected tags are missing (N listed)
-#   unreleased  images exist but no release tag (unpinnable, e.g. old push builds)
-#   missing     neither
-#
-# Exit status:
-#   0  every supported major is published
-#   1  at least one is not (drift)
-#   2  the registry or the tag list could not be read — never reported as drift
-#
-# OWNER and IMAGE override the inferred repository owner and main image name.
+# Exit 0 clean, 1 drift, 2 registry unreadable. Usage: release-drift.sh [--text|--markdown|--json];
+# OWNER and IMAGE override the inferred repository owner and image name.
 set -euo pipefail
 
 usage() {
@@ -54,13 +25,11 @@ if [ ! -f versions.json ]; then
   exit 2
 fi
 
-# GITHUB_REPOSITORY is set on Actions runners; fall back to the git remote so
-# the script also works from a developer checkout.
+# GITHUB_REPOSITORY on runners; fall back to the git remote for a checkout.
 owner=${OWNER:-${GITHUB_REPOSITORY:-}}
 owner=${owner%%/*}
 if [ -z "${owner}" ]; then
-  # `|| true`: under `set -e` a checkout without a remote would otherwise abort
-  # with no message instead of reaching the explicit error below.
+  # || true: under set -e a checkout without a remote would abort before the explicit error.
   remote=$(git config --get remote.origin.url 2>/dev/null || true)
   owner=$(printf '%s' "${remote}" | sed -E 's#^(git@|https://|ssh://)[^:/]+[:/]([^/]+)/.*#\2#')
 fi
@@ -73,9 +42,8 @@ image=${IMAGE:-golang-cross}
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp:-}"' EXIT
 
-# One listing per repository the expected sets actually reference. A registry
-# that cannot be read is a broken check, not a finding, so it exits 2 instead of
-# being reported as drift.
+# One listing per referenced repository; an unreadable registry is a broken
+# check (exit 2), not drift.
 fetch_tags() { # <repository> <listing name>
   if ! bash scripts/registry-tags.sh "${owner}" "$1" >"${tmp}/$2" 2>"${tmp}/$2.err"; then
     echo "cannot list tags for ${owner}/$1:" >&2
@@ -91,8 +59,7 @@ if [ "$(jq -r '[.releases[] | select(.builders | index("osxcross"))] | length > 
   fetch_tags golang-cross-builder builder
 fi
 
-# Release tags, from the remote so a stale clone cannot hide a release. Falls
-# back to the local tag list when the remote is not readable (private forks).
+# Remote tags, so a stale clone cannot hide a release; local list as fallback.
 if raw=$(git ls-remote --tags --refs origin 2>/dev/null); then
   printf '%s\n' "${raw}" | sed 's#.*refs/tags/##' >"${tmp}/git-tags"
 else
@@ -105,12 +72,11 @@ drift=0
 while IFS='|' read -r major version builders codenames; do
   [ -n "${major}" ] || continue
   bare=${version#go}
-  # `v1.24.13-0`, `v1.24.13-0-trixie-zig`, ... The trailing dash keeps v1.24.1
-  # from matching v1.24.13.
+  # The trailing dash keeps v1.24.1 from matching v1.24.13.
   escaped=$(printf '%s' "${bare}" | sed 's/\./\\./g')
 
-  # Newest revision with a release tag (what "published" has to mean) and the
-  # newest revision with any image (what to show when nothing is released).
+  # Newest revision with a release tag (what "published" means) and the newest
+  # with any image (what to show when nothing is released).
   tag_rev=$(grep -oE "^v?${escaped}-[0-9]+$" "${tmp}/git-tags" |
     sed -E "s/^v?${escaped}-//" | sort -n | tail -1 || true)
   image_rev=$(grep -oE "^v?${escaped}-[0-9]+" "${tmp}/main" |
@@ -136,10 +102,8 @@ while IFS='|' read -r major version builders codenames; do
     drift=$((drift + 1))
   else
     revision="${tag_rev}"
-    # The expected set mirrors the skip guard in release-golang-cross.yml: the
-    # tools base for every codename, the zig image for every codename plus the
-    # codename-less alias (owned by trixie), and for osxcross both the builder
-    # base and the main image it produces.
+    # Mirrors release-golang-cross.yml's skip guard: tools per codename, zig per
+    # codename + the trixie alias, osxcross builder + main image.
     missing=""
     alias_done=0
     for codename in $(printf '%s' "${codenames}" | tr ',' ' '); do

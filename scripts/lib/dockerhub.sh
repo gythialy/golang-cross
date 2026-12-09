@@ -1,13 +1,6 @@
 #!/bin/bash
-# Docker Hub probes shared by the update and compatibility checks.
-#
-# Two scripts ask the same question — "does this golang base image exist?" —
-# and used to answer it from two different sources: check-update.sh through the
-# registry v2 API, check-os-compat.sh by scraping the hub.docker.com web JSON.
-# They could disagree, and only one of them was authoritative. This is that one.
-#
-# Source it; do not execute it. Callers set:
-#   GOLANG_REGISTRY_TOKEN  (optional, cached internally)
+# Docker Hub probes shared by the update and compatibility checks; the registry
+# v2 API is authoritative. Source it, do not execute it.
 
 GOLANG_REGISTRY_TOKEN=""
 
@@ -20,11 +13,8 @@ dockerhub_registry_token() {
   printf '%s' "${GOLANG_REGISTRY_TOKEN}"
 }
 
-# $1 = version without the "go" prefix (1.26.12), $2 = codename (trixie).
-# 0 = published, 1 = tag missing, 2 = could not ask the registry.
-#
-# The tri-state matters: "could not ask" is not evidence of absence, so callers
-# must not report it as drift or as a green check.
+# $1 = bare version (1.26.12), $2 = codename. 0 = published, 1 = missing, 2 = unknown.
+# Tri-state: "could not ask" is not evidence of absence.
 dockerhub_golang_image_published() {
   local version=$1 codename=$2 token code
   token=$(dockerhub_registry_token)

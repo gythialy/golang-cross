@@ -29,8 +29,7 @@ write_version() {
   echo "${1}=${2}" >>"${VERSIONS_ENV}"
 }
 
-# Write one major's version + sha into versions.json, creating the entry (with
-# the defaults the build matrix expects) when the major is new.
+# Write one major's version + sha, creating the entry (matrix defaults) when new.
 sync_versions_json() {
   local major_minor=$1
   local new_version=$2
@@ -38,10 +37,8 @@ sync_versions_json() {
   if [[ ! -f "${VERSIONS_JSON}" ]]; then
     return 0
   fi
-  # NEW major (listed in .supported but missing from .releases): create the
-  # entry with the detected version/sha and explicit default codenames/builders
-  # (zig + bookworm/trixie are the forward path since 1.25). The PR diff still
-  # surfaces these defaults for a conscious toolchain review.
+  # New major: create the entry with explicit defaults (zig + bookworm/trixie);
+  # the PR diff surfaces them for a conscious toolchain review.
   if ! jq -e --arg m "${major_minor}" '.releases[$m]' "${VERSIONS_JSON}" >/dev/null 2>&1; then
     jq --arg m "${major_minor}" --arg v "${new_version}" --arg s "${new_sha}" \
       '.releases[$m] = {version: $v, sha256: $s, codenames: ["bookworm", "trixie"], builders: ["zig"]}' \
@@ -62,19 +59,12 @@ sync_versions_json() {
   echo "synced versions.json: ${major_minor} -> ${new_version}"
 }
 
-# The go.dev tarball and the official Docker Hub image do not land together:
-# go1.26.12/go1.27.5 were on go.dev at 17:33Z on 2026-12-08, while
-# golang:1.26.12-trixie only appeared at 19:24Z (~1h50m later). Every image
-# built here FROMs golang:<version>-<codename>, so a bump taken straight from
-# go.dev names a tag that does not exist yet and dies inside buildx hours
-# later with "failed to resolve source metadata". Verify the tags first and
-# defer the major to the next run: no versions.json write means no diff, the
-# workflow reports skip=true, and the daily cron picks it up once Hub catches up.
+# go.dev and Docker Hub do not land together, and every image FROMs
+# golang:<version>-<codename>: verify the tag first and defer the major.
 # shellcheck source=scripts/lib/dockerhub.sh
 . "${REPO_ROOT}/scripts/lib/dockerhub.sh"
 
-# Codenames this major is built for. A major that is not in versions.json yet
-# gets the same defaults sync_versions_json writes.
+# Codenames for this major; a new major gets the defaults sync_versions_json writes.
 golang_codenames() {
   local major_minor=$1 codenames
   codenames=$(jq -r --arg m "${major_minor}" \
@@ -83,11 +73,8 @@ golang_codenames() {
   printf '%s' "${codenames:-bookworm trixie}"
 }
 
-# First codename of this major whose golang image is not on Docker Hub yet,
-# as "<version>-<codename>"; empty when every one is published.
-#
-# Returns 0 either way: an unreachable registry is not evidence that the image
-# is absent, and the caller must not turn that into a bump or into drift.
+# First codename missing on Docker Hub as "<version>-<codename>", empty if all published.
+# Returns 0 either way: an unreachable registry is not evidence of absence.
 first_unpublished_golang_image() {
   local version=$1 major_minor=$2 codename rc=0
   for codename in $(golang_codenames "${major_minor}"); do
@@ -99,9 +86,8 @@ first_unpublished_golang_image() {
   done
 }
 
-# check every supported go major.minor from versions.json for the latest
-# stable patch + sha256, and sync any changes back into versions.json.
-# $DOCKERFILE (Dockerfile.tools by default) tracks the newest supported major.
+# Check every supported major for its latest patch + sha256 and sync into
+# versions.json; $DOCKERFILE (Dockerfile.tools) tracks the newest major.
 update_golang() {
   local golang_version_file=${TMP_DIR}/golang.json
   curl -fsSL "https://go.dev/dl/?mode=json&include=all" >"${golang_version_file}"
@@ -120,10 +106,8 @@ update_golang() {
     return 0
   fi
 
-  # Discover a newly released Go major (e.g. 1.27 became stable) that is not
-  # yet in .supported, and append it so the loop below creates its releases
-  # entry (via sync_versions_json) and bumps the tools Dockerfile to it. The
-  # newest stable version's major is always the highest supported after this.
+  # Discover a newly released stable major and append it to .supported, so the
+  # loop below creates its entry and bumps the tools Dockerfile to it.
   local newest_stable newest_major
   newest_stable=$(jq -r 'first(.[] | select(.stable == true) | .version)' "${golang_version_file}")
   newest_major="${newest_stable%.*}"
@@ -152,10 +136,8 @@ update_golang() {
 
     echo "golang ${major_minor}: latest stable ${latest_version}"
 
-    # track the newest supported major for the tools Dockerfile. Done for
-    # every major, up-to-date or not: on a steady-state run nothing has moved
-    # and this still has to resolve the published version the Dockerfile
-    # already FROMs.
+    # Track the newest major for the tools Dockerfile, even when nothing moved:
+    # it still has to resolve the version the Dockerfile already FROMs.
     if [[ -z "${latest_major}" || "${major_minor}" > "${latest_major}" ]]; then
       latest_major="${major_minor}"
       latest_major_version="${latest_version}"
@@ -169,16 +151,14 @@ update_golang() {
       continue
     fi
 
-    # Defer the whole major while Docker Hub is still missing one of its
-    # codenames. Skipping the major (rather than only the unpublished codename)
-    # keeps the built matrix identical to what versions.json advertises.
+    # Defer the whole major while one codename is missing on Docker Hub, so the
+    # built matrix stays identical to what versions.json advertises.
     local unpublished
     unpublished=$(first_unpublished_golang_image "${latest_version#go}" "${major_minor}")
     if [[ -n "${unpublished}" ]]; then
       echo "upstream golang image not published yet (${unpublished}), skipping ${major_minor} this run"
-      # Already tracked above as if the bump happened — move it back to the
-      # version that IS published, or the tools Dockerfile would be pointed at
-      # the very image this branch refused to trust.
+      # Undo the tracking above, or the tools Dockerfile points at the very
+      # image this branch refused to trust.
       if [[ "${latest_major}" == "${major_minor}" ]]; then
         case "${cur_version}" in
         "" | null)
@@ -192,9 +172,8 @@ update_golang() {
       continue
     fi
 
-    # Only count majors whose versions.json sync actually succeeded, so a sync
-    # failure cannot produce a PR that claims to bump a version it did not
-    # persist (e.g. a new major whose entry could not be created).
+    # Count only majors whose sync succeeded, or the PR would claim a bump that
+    # was never persisted.
     if sync_versions_json "${major_minor}" "${latest_version}" "${latest_sha}"; then
       GO_CHANGED=true
       if [[ -z "${UPDATED_MAJORS}" ]]; then
@@ -208,10 +187,8 @@ update_golang() {
     fi
   done
 
-  # update the tools Dockerfile to the newest supported major (if needed).
-  # Dockerfile.tools FROMs golang:${GO_VERSION}-${OS_CODENAME} with a bare
-  # version (no "go" prefix), and no longer downloads the Go tarball, so
-  # GOLANG_DIST_SHA is gone from it.
+  # Point the tools Dockerfile at the newest major: it FROMs
+  # golang:${GO_VERSION}-${OS_CODENAME}, bare version, no Go tarball anymore.
   local go_version_old latest_major_version_bare
   latest_major_version_bare="${latest_major_version#go}"
   go_version_old=$(sed -n 's/ARG GO_VERSION=\(.*\)/\1/p' "$DOCKERFILE")
@@ -220,10 +197,8 @@ update_golang() {
     exit 1
   fi
 
-  # A run that moved nothing (every major already current, or every bump
-  # deferred because Docker Hub has not published the base image yet) leaves
-  # no major to point the Dockerfile at. Stop as a no-op instead of tripping
-  # the guard above — a deferred bump must not turn into a red run.
+  # Nothing moved (or every bump was deferred): stop as a no-op instead of
+  # tripping the guard above -- a deferred bump must not turn into a red run.
   if [[ -z "${latest_major_version_bare}" ]]; then
     echo "no golang base image to bump to yet, nothing to do"
     GO_CHANGED=false
@@ -237,8 +212,7 @@ update_golang() {
   fi
 
   write_version GO_VERSION "${latest_major_version}"
-  # machine-readable list of supported majors that moved (consumed by
-  # auto-release-go.yml to build exactly those builder images)
+  # Machine-readable: auto-release-go.yml builds exactly these majors.
   if [[ -n "${UPDATED_MAJORS}" ]]; then
     write_version UPDATED_MAJORS "${UPDATED_MAJORS}"
   fi
@@ -263,8 +237,7 @@ update_golang_single() {
   if [[ "${latest_go_version_bare}" == "${go_version_old}" ]]; then
     echo "golang is up to date: ${go_version_old}"
   else
-    # Same upstream race as the multi-major path: do not write a version whose
-    # golang:<version>-<codename> base image Docker Hub has not published yet.
+    # Same upstream race: do not write a version whose base image is not published.
     local unpublished
     unpublished=$(first_unpublished_golang_image "${latest_go_version_bare}" "${latest_go_version_bare%.*}")
     if [[ -n "${unpublished}" ]]; then
@@ -275,10 +248,8 @@ update_golang_single() {
     GO_CHANGED=true
     sed_inplace "s/ARG GO_VERSION=.*/ARG GO_VERSION=${latest_go_version_bare}/" "$DOCKERFILE"
     echo -e "update golang from $go_version_old to ${latest_go_version_bare}"
-    # sync_versions_json keys on major.minor; passing the full version would
-    # create a .releases["1.27.4"] entry that builder.yml turns into a matrix
-    # row with no codenames. Same for UPDATED_MAJORS, which is the key the
-    # downstream jq lookups use.
+    # sync_versions_json keys on major.minor: a full version would create a
+    # .releases["1.27.4"] entry whose matrix row has no codenames.
     sync_versions_json "${latest_go_version_bare%.*}" "${latest_go_version}" "${latest_golang_dist_sha}"
     write_version UPDATED_MAJORS "${latest_go_version_bare%.*}"
   fi
@@ -366,8 +337,7 @@ update_repo() {
 }
 
 update_goimports() {
-  # goimports ships in the golang.org/x/tools Go module (no GitHub release),
-  # so query the module proxy for the latest version instead.
+  # goimports has no GitHub release; query the module proxy instead.
   local latest_goimports_version
   latest_goimports_version=$(curl -fsSL "https://proxy.golang.org/golang.org/x/tools/@latest" | jq -r '.Version')
 
@@ -390,9 +360,8 @@ update_goimports() {
 }
 
 update_zig() {
-  # zig is tracked in Dockerfile.zig (the experimental builder), not the
-  # main Dockerfile. ziglang.org/download/index.json lists releases plus
-  # "master"; pick the newest semver release.
+  # zig lives in Dockerfile.zig. index.json lists releases plus "master"; pick
+  # the newest semver release.
   local zig_dockerfile=${ZIG_DOCKERFILE:-Dockerfile.zig}
   if [[ ! -f "${zig_dockerfile}" ]]; then
     echo "zig Dockerfile not found: ${zig_dockerfile}, skip"
@@ -420,13 +389,11 @@ update_zig() {
   write_version ZIG_VERSION "${latest_zig_version}"
 }
 
-# tools-only mode: manually update tool versions without a golang change
-# (used by auto-release-go.yml workflow_dispatch input `tools_only`)
+# tools-only: update tools without a golang check (auto-release-go.yml dispatch).
 TOOLS_ONLY=false
 if [[ "${1:-}" == "--tools-only" ]]; then
   TOOLS_ONLY=true
-  # $1 is the --tools-only flag, not a Dockerfile path; pin the target
-  # explicitly so the tools get updated in the right file.
+  # $1 is the flag, not a Dockerfile path: pin the target explicitly.
   DOCKERFILE=Dockerfile.tools
   echo "tools-only mode: skip golang check, update tools only"
 fi
@@ -437,7 +404,7 @@ else
   GO_CHANGED=false
 fi
 
-# tools follow golang on schedule; in tools-only mode they run regardless
+# tools follow golang; in tools-only mode they run regardless
 if [[ "${TOOLS_ONLY}" == "true" || "${GO_CHANGED}" == "true" ]]; then
   update_repo 'sigstore/cosign' 'cosign_checksums.txt' 'COSIGN_VERSION' 'COSIGN_SHA' 'cosign-linux-amd64$' 'cosign-linux-arm64$'
   update_repo 'anchore/syft' 'checksums.txt' 'SYFT_VERSION' 'SYFT_SHA' 'linux_amd64.tar.gz$' 'linux_arm64.tar.gz$'
@@ -453,15 +420,13 @@ else
 fi
 
 write_version GO_CHANGED "${GO_CHANGED}"
-# Snapshot before the tmp dir is removed and before leaving the repo root:
-# versions.env is a relative path, and the consumer reads the `##VERSIONS##`
-# block to end-of-output, so neither the popd banner nor a late echo may land
-# in it.
+# Snapshot before rm/popd: versions.env is relative and the consumer reads the
+# ##VERSIONS## block to end-of-output, so nothing may land in it late.
 VERSIONS_BLOCK=$(cat "${VERSIONS_ENV}")
 
 rm -rf ${TMP_DIR}
 popd >/dev/null || exit
 
-# machine-readable versions for CI (consumed by .github/workflows/auto-release-go.yml)
+# Machine-readable versions for CI.
 echo "##VERSIONS##"
 printf '%s\n' "${VERSIONS_BLOCK}"
