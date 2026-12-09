@@ -48,6 +48,16 @@ Match `merge_commit_sha == <commit>` instead: it equals the squash or merge comm
 itself. That bug shipped in #523 and was caught only by the first real merge
 (#526); the unit-level check passed because it was fed hand-picked old commits.
 
+**`gh workflow run --ref <tag>` executes the workflow file at that tag, not on
+`main`.** Dispatching an old tag is therefore not a way to test current workflow
+code — it tests whatever shipped with that tag. Doing exactly that against
+`v1.27.4-0` ran the pre-#522 guard (`if [ "$EVENT_NAME" = "release" ]`, which
+`workflow_dispatch` bypasses), rebuilt and re-pushed every v1.27.4-0 image, and
+stranded the previous digests. They stay pullable and validly signed, but nothing
+points at them any more. To exercise current code, dispatch a tag cut from a
+commit that contains it — the tags `publish-on-merge` cuts satisfy this, historical
+ones do not.
+
 ## Lint baselines (compare counts, not "no errors")
 
 | command | baseline | where |
