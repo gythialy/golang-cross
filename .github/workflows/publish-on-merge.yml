@@ -46,8 +46,16 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           # By commit, not "latest merged": concurrent merges would race.
-          number=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/pulls" \
-            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+          # Not by base.ref: a stacked PR targets its parent branch, not main,
+          # so only the bottom of a stack would ever match.
+          pulls=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/pulls")
+          echo "commits/${SHA}/pulls: $(jq 'length' <<<"${pulls}") associated"
+          # merge_commit_sha identifies a squash or merge commit exactly; a rebase
+          # merge leaves it null, so fall back to the only merged PR if there is one.
+          number=$(jq -r --arg sha "${SHA}" '
+            ([.[] | select(.merged_at != null and .merge_commit_sha == $sha)][0].number)
+            // ([.[] | select(.merged_at != null)] | if length == 1 then .[0].number else empty end)
+            // empty' <<<"${pulls}")
           echo "number=${number}" >> "$GITHUB_OUTPUT"
 
           labels=""
