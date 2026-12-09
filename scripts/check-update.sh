@@ -65,6 +65,54 @@ sync_versions_json() {
   echo "synced versions.json: ${major_minor} -> ${new_version}"
 }
 
+# The go.dev tarball and the official Docker Hub image do not land together:
+# go1.26.12/go1.27.5 were on go.dev at 17:33Z on 2026-12-08, while
+# golang:1.26.12-trixie only appeared at 19:24Z (~1h50m later). Every image
+# built here FROMs golang:<version>-<codename>, so a bump taken straight from
+# go.dev names a tag that does not exist yet and dies inside buildx hours
+# later with "failed to resolve source metadata". Verify the tags first and
+# defer the major to the next run: no versions.json write means no diff, the
+# workflow reports skip=true, and the daily cron picks it up once Hub catches up.
+GOLANG_REGISTRY_TOKEN=""
+
+golang_registry_token() {
+  if [[ -z "${GOLANG_REGISTRY_TOKEN}" ]]; then
+    GOLANG_REGISTRY_TOKEN=$(curl -fsSL \
+      "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/golang:pull" \
+      | jq -r '.token // empty' 2>/dev/null) || true
+  fi
+  printf '%s' "${GOLANG_REGISTRY_TOKEN}"
+}
+
+# Codenames this major is built for. A major that is not in versions.json yet
+# gets the same defaults sync_versions_json writes.
+golang_codenames() {
+  local major_minor=$1 codenames
+  codenames=$(jq -r --arg m "${major_minor}" \
+    '(.releases[$m].codenames // ["bookworm", "trixie"]) | join(" ")' \
+    "${VERSIONS_JSON}" 2>/dev/null) || true
+  printf '%s' "${codenames:-bookworm trixie}"
+}
+
+# $1 = version without the "go" prefix (1.26.12), $2 = codename (trixie).
+# 0 = published, 1 = tag missing, 2 = could not ask the registry.
+golang_image_published() {
+  local version=$1 codename=$2 token code
+  token=$(golang_registry_token)
+  if [[ -z "${token}" ]]; then
+    return 2
+  fi
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${token}" \
+    -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+    "https://registry-1.docker.io/v2/library/golang/manifests/${version}-${codename}") || return 2
+  case "${code}" in
+  200) return 0 ;;
+  404) return 1 ;;
+  *) return 2 ;;
+  esac
+}
+
 # check every supported go major.minor from versions.json for the latest
 # stable patch + sha256, and sync any changes back into versions.json.
 # The main Dockerfile tracks the newest supported major.
@@ -118,7 +166,10 @@ update_golang() {
 
     echo "golang ${major_minor}: latest stable ${latest_version}"
 
-    # track the newest supported major for the tools Dockerfile
+    # track the newest supported major for the tools Dockerfile. Done for
+    # every major, up-to-date or not: on a steady-state run nothing has moved
+    # and this still has to resolve the published version the Dockerfile
+    # already FROMs.
     if [[ -z "${latest_major}" || "${major_minor}" > "${latest_major}" ]]; then
       latest_major="${major_minor}"
       latest_major_version="${latest_version}"
@@ -131,6 +182,38 @@ update_golang() {
       echo "golang ${major_minor} is up to date: ${cur_version}"
       continue
     fi
+
+    # Defer the whole major while Docker Hub is still missing one of its
+    # codenames — see golang_image_published. Skipping the major (rather than
+    # only the unpublished codename) keeps the built matrix identical to what
+    # versions.json advertises; a registry we cannot reach is not evidence
+    # that the image is absent, so it stays deferred too.
+    local codename unpublished="" probe_rc=0
+    for codename in $(golang_codenames "${major_minor}"); do
+      golang_image_published "${latest_version#go}" "${codename}" || probe_rc=$?
+      if [[ "${probe_rc}" -ne 0 ]]; then
+        unpublished="${unpublished} ${latest_version}-${codename}"
+        break
+      fi
+    done
+    if [[ -n "${unpublished}" ]]; then
+      echo "upstream golang image not published yet (${unpublished# }), skipping ${major_minor} this run"
+      # Already tracked above as if the bump happened — move it back to the
+      # version that IS published, or the tools Dockerfile would be pointed at
+      # the very image this branch refused to trust.
+      if [[ "${latest_major}" == "${major_minor}" ]]; then
+        case "${cur_version}" in
+        "" | null)
+          # new major, nothing published to fall back to
+          latest_major=""
+          latest_major_version=""
+          ;;
+        *) latest_major_version="${cur_version}" ;;
+        esac
+      fi
+      continue
+    fi
+
     # Only count majors whose versions.json sync actually succeeded, so a sync
     # failure cannot produce a PR that claims to bump a version it did not
     # persist (e.g. a new major whose entry could not be created).
@@ -154,9 +237,20 @@ update_golang() {
   local go_version_old latest_major_version_bare
   latest_major_version_bare="${latest_major_version#go}"
   go_version_old=$(sed -n 's/ARG GO_VERSION=\(.*\)/\1/p' "$DOCKERFILE")
-  if [[ -z "${latest_major_version_bare}" || -z "${go_version_old}" ]]; then
+  if [[ -z "${go_version_old}" ]]; then
     echo "invalid golang version value"
     exit 1
+  fi
+
+  # A run that moved nothing (every major already current, or every bump
+  # deferred because Docker Hub has not published the base image yet) leaves
+  # no major to point the Dockerfile at. Stop as a no-op instead of tripping
+  # the guard above — a deferred bump must not turn into a red run.
+  if [[ -z "${latest_major_version_bare}" ]]; then
+    echo "no golang base image to bump to yet, nothing to do"
+    GO_CHANGED=false
+    write_version GO_VERSION "${go_version_old}"
+    return 0
   fi
   if [[ "${latest_major_version_bare}" != "${go_version_old}" ]]; then
     GO_CHANGED=true
@@ -192,6 +286,21 @@ update_golang_single() {
   if [[ "${latest_go_version_bare}" == "${go_version_old}" ]]; then
     echo "golang is up to date: ${go_version_old}"
   else
+    # Same upstream race as the multi-major path: do not write a version whose
+    # golang:<version>-<codename> base image Docker Hub has not published yet.
+    local codename unpublished="" probe_rc=0
+    for codename in $(golang_codenames "${latest_go_version_bare}"); do
+      golang_image_published "${latest_go_version_bare}" "${codename}" || probe_rc=$?
+      if [[ "${probe_rc}" -ne 0 ]]; then
+        unpublished="${unpublished} ${latest_go_version_bare}-${codename}"
+        break
+      fi
+    done
+    if [[ -n "${unpublished}" ]]; then
+      echo "upstream golang image not published yet (${unpublished# }), staying at ${go_version_old}"
+      write_version GO_VERSION "${latest_go_version}"
+      return 0
+    fi
     GO_CHANGED=true
     sed_inplace "s/ARG GO_VERSION=.*/ARG GO_VERSION=${latest_go_version_bare}/" "$DOCKERFILE"
     echo -e "update golang from $go_version_old to ${latest_go_version_bare}"
