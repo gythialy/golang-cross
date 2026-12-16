@@ -38,8 +38,15 @@ missing key renders as an object of nulls, not as null.
    explicit.
 3. **Recovery is re-dispatching against the tag that already exists**, not
    re-running `publish-on-merge`: a re-run derives `N+1` and leaves the original
-   tag empty forever. `release-drift.sh` only inspects the highest revision, so it
-   will not notice either.
+   tag empty forever. `release-drift.sh` inspects every revision of the pinned
+   patch, so a half-finished one stays visible even after a later revision
+   publishes.
+
+**`outputs` with `push-by-digest=true` and `tags:` cannot coexist.** Both become
+image names, and buildx fails every leg with `can't push tagged ref … by digest`.
+Push by digest only; the assemble job owns the tag. `build` also has to wait on
+`assemble-tools` (`needs`), because its Dockerfile `FROM`s the tag assemble-tools
+creates.
 
 **Never identify a merged PR by `base.ref == "main"`.** In a stack every PR except
 the bottom one targets its parent branch, so that filter matches only the bottom

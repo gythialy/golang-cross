@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Usage: build-fingerprint.sh <tools|major> [zig|osxcross|main]
+#        build-fingerprint.sh tools <go-version> <codename>
 # Prints a hash over the inputs that decide an image's contents. See
 # docs/development.md#what-counts-as-needs-publishing for why it is not the SHA.
 set -euo pipefail
@@ -19,7 +20,16 @@ digest() {
 }
 
 if [[ "${scope}" == tools ]]; then
-  digest <Dockerfile.tools
+  [ $# -ge 3 ] || {
+    echo "usage: build-fingerprint.sh tools <go-version> <codename>" >&2
+    exit 2
+  }
+  # The tools image varies by both build args; the Dockerfile alone is not
+  # the input set.
+  {
+    cat Dockerfile.tools
+    printf '%s\n%s\n' "$2" "$3"
+  } | digest
   exit 0
 fi
 

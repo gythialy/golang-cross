@@ -177,18 +177,22 @@ jobs:
             fi
 
             echo "Publishing ${VERSION:-all supported majors} at revision ${REVISION} from ${GITHUB_REF_NAME}"
-          fi
 
-          REVISION="${REVISION:-0}"
-          # Exact, not grep: grep matches per line, so a multi-line value would
-          # inject a second entry into the metadata-action tag list.
-          case "$REVISION" in
-            ''|*[!0-9]*|0?*)
-              echo "revision must be a canonical non-negative integer (no leading" >&2
-              echo "zeros), got: '${REVISION}'" >&2
-              exit 1
-              ;;
-          esac
+            REVISION="${REVISION:-0}"
+            # Exact, not grep: grep matches per line, so a multi-line value would
+            # inject a second entry into the metadata-action tag list.
+            case "$REVISION" in
+              ''|*[!0-9]*|0?*)
+                echo "revision must be a canonical non-negative integer (no leading" >&2
+                echo "zeros), got: '${REVISION}'" >&2
+                exit 1
+                ;;
+            esac
+          else
+            # The PR stage pushes the tools base too; a run-unique revision keeps
+            # those tags off a released vX.Y.Z-N.
+            REVISION="pr-${GITHUB_RUN_ID}"
+          fi
 
           echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -288,7 +292,7 @@ jobs:
       # without rebuilding.
       - name: Build-input fingerprint
         id: fingerprint
-        run: echo "value=$(bash scripts/build-fingerprint.sh tools)" >> "$GITHUB_OUTPUT"
+        run: echo "value=$(bash scripts/build-fingerprint.sh tools '${{ matrix.go_version }}' '${{ matrix.codename }}')" >> "$GITHUB_OUTPUT"
 
       - name: Docker meta
         id: meta
@@ -319,7 +323,6 @@ jobs:
           build-args: |
             GO_VERSION=${{ steps.tools.outputs.go_bare }}
             OS_CODENAME=${{ matrix.codename }}
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Registry cache: no 7-day TTL and outside the 10 GB Actions cache
           # quota. The gha scope is a read fallback only.
@@ -427,7 +430,7 @@ jobs:
             --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/builder.yml@${GITHUB_REF}"
 
   build:
-    needs: [load-versions, build-tools]
+    needs: [load-versions, build-tools, assemble-tools]
     # Per-tag lock keyed on what this leg pushes; codename-less aliases have a
     # single owner leg (trixie zig), so splitting the group cannot race them.
     concurrency:
@@ -532,7 +535,7 @@ jobs:
             OSX_VERSION_MIN=10.13
             OSX_CROSS_COMMIT=ff8d100f3f026b4ffbe4ce96d8aac4ce06f1278b
             OS_CODENAME=${{ matrix.codename }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ matrix.builder != 'zig' && steps.meta.outputs.tags || '' }}
           labels: ${{ steps.meta.outputs.labels }}
           # Registry cache: no 7-day TTL, outside the 10 GB Actions quota; per
           # builder x codename, shared across majors since layers no longer depend on the Go patch.

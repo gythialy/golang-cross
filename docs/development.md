@@ -109,7 +109,10 @@ Where CI runs them:
 
 - `builder.yml`, PR stage (`push_images=false`): builds the zig image with
   `--load` and runs **both** smoke tests against that local image — this is the
-  only functional check a PR gets.
+  only functional check a PR gets. The tools base is still pushed so the zig and
+  osxcross jobs can pull it; it goes out by digest, assembled under the
+  run-unique revision `pr-<run id>`, so a pre-merge run never touches a released
+  `vX.Y.Z-N` tag.
 - `release-golang-cross.yml` (osxcross, trixie leg only): runs the sqlite smoke
   test against the just-published image, after signing.
 
@@ -181,20 +184,25 @@ already verify. Nothing about the signature changed.
 
 ### What counts as "needs publishing"
 
-`scripts/needs-release.sh` asks two questions per supported major:
+`scripts/needs-release.sh` reports, per supported major:
 
 | reason | meaning |
 | --- | --- |
 | `missing` | `versions.json` pins a Go patch that has no image yet |
+| `incomplete` | a release tag's expected image set is not complete |
 | `fingerprint` | the build inputs moved since the image was built |
 | `unknown` | the image predates the fingerprint label; skipped unless `--bootstrap` |
+
+An unreadable registry exits 2 instead of reporting a reason, so a merge never
+acts on a guess.
 
 The fingerprint is a hash over `Dockerfile.tools`, the builder's Dockerfile and
 the major's `versions.json` entry (`scripts/build-fingerprint.sh`), stamped on
 the image as `io.gythialy.build-fingerprint` and read back with
 `scripts/published-fingerprint.sh`. It exists because a tools-only bump does not
 touch `versions.json` — with a manifest-only diff it would publish nothing, and
-the images would keep serving the old toolchain silently.
+the images would keep serving the old toolchain silently. For the tools image the
+hash also covers its `GO_VERSION` and `OS_CODENAME` build args.
 
 The commit SHA in `org.opencontainers.image.revision` is not the fingerprint: it
 moves on every merge, so a docs-only commit would read as a rebuild.
@@ -213,8 +221,10 @@ A direct push to `main` has no PR to classify and never publishes.
 
 `N` is one past the highest existing `vX.Y.Z-N` tag **for that Go patch**. A tag
 whose image set is incomplete is a half-finished publish: `publish-on-merge`
-resumes that `N` rather than cutting the next one and stranding it. `N` is the
-build revision — the same Go version rebuilt for a tool bump or a signing fix.
+resumes that `N` rather than cutting the next one and stranding it; every
+revision tag of the patch is checked, so a later complete revision cannot hide
+an earlier incomplete one. `N` is the build revision — the same Go version
+rebuilt for a tool bump or a signing fix.
 
 `scripts/missing-images.sh` answers "is this release complete?", and is the same
 list `release-golang-cross.yml`'s skip guard uses.
@@ -238,6 +248,11 @@ The skip guard decides what that does:
 
 Resuming from the **tag** is the whole point: re-running `publish-on-merge`
 would derive `N+1` and leave the original tag empty.
+
+A dispatch runs the workflow file at the tag, so a tag cut from a commit whose
+workflow has a bug keeps failing until the tag is moved to a commit containing
+the fix. The tag name — and with it the cosign identity
+`@refs/tags/vX.Y.Z-N` — does not change.
 
 ### `scripts/release.sh`
 
@@ -264,9 +279,11 @@ owned by exactly one codename (trixie), so the two legs cannot race for them.
 
 `release-drift.yml` re-checks `versions.json` against the registry (weekly,
 after every release, and on `workflow_dispatch`) and keeps a single tracking
-issue open while any supported major is not properly released. The issue body
-carries copy-pasteable publish commands, pinned to the commit the check read so a
-release cut later still tags the manifest that pins the patch. Run it by hand:
+issue open while any supported major is not properly released. Every revision
+tag of the pinned patch is checked; the issue names the highest incomplete one.
+The issue body carries copy-pasteable publish commands, pinned to the commit the
+check read so a release cut later still tags the manifest that pins the patch.
+Run it by hand:
 
 ```sh
 bash scripts/release-drift.sh --markdown   # 0 ok, 1 drift, 2 registry unreadable
