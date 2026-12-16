@@ -101,44 +101,57 @@ while IFS='|' read -r major version builders codenames; do
     fi
     drift=$((drift + 1))
   else
-    revision="${tag_rev}"
-    # Mirrors release-golang-cross.yml's skip guard: tools per codename, zig per
-    # codename + the trixie alias, osxcross builder + main image.
+    # Every release tag of this patch must have its expected image set, not just
+    # the newest: a later complete revision must not mask an earlier half-finished
+    # one. Show the highest incomplete revision so the issue names what to resume.
+    revision=""
     missing=""
-    alias_done=0
-    for codename in $(printf '%s' "${codenames}" | tr ',' ' '); do
-      want="v${bare}-${revision}-${codename}"
-      if ! grep -Fxq -- "${want}" "${tmp}/tools"; then
-        missing="${missing:+${missing},}golang-cross-tools:${want}"
-      fi
-      case ",${builders}," in
-        *",zig,"*)
-          want="v${bare}-${revision}-${codename}-zig"
-          if ! grep -Fxq -- "${want}" "${tmp}/main"; then
-            missing="${missing:+${missing},}${image}:${want}"
-          fi
-          if [ "${codename}" = trixie ] && [ "${alias_done}" = 0 ]; then
-            want="v${bare}-${revision}"
+    for r in $(grep -oE "^v?${escaped}-[0-9]+$" "${tmp}/git-tags" |
+      sed -E "s/^v?${escaped}-//" | sort -rn || true); do
+      # Mirrors release-golang-cross.yml's skip guard: tools per codename, zig per
+      # codename + the trixie alias, osxcross builder + main image.
+      rev_missing=""
+      alias_done=0
+      for codename in $(printf '%s' "${codenames}" | tr ',' ' '); do
+        want="v${bare}-${r}-${codename}"
+        if ! grep -Fxq -- "${want}" "${tmp}/tools"; then
+          rev_missing="${rev_missing:+${rev_missing},}golang-cross-tools:${want}"
+        fi
+        case ",${builders}," in
+          *",zig,"*)
+            want="v${bare}-${r}-${codename}-zig"
             if ! grep -Fxq -- "${want}" "${tmp}/main"; then
-              missing="${missing:+${missing},}${image}:${want}"
+              rev_missing="${rev_missing:+${rev_missing},}${image}:${want}"
             fi
-            alias_done=1
-          fi
-          ;;
-      esac
-      case ",${builders}," in
-        *",osxcross,"*)
-          want="v${bare}-${revision}-${codename}"
-          if ! grep -Fxq -- "${want}" "${tmp}/builder"; then
-            missing="${missing:+${missing},}golang-cross-builder:${want}"
-          fi
-          if ! grep -Fxq -- "${want}" "${tmp}/main"; then
-            missing="${missing:+${missing},}${image}:${want}"
-          fi
-          ;;
-      esac
+            if [ "${codename}" = trixie ] && [ "${alias_done}" = 0 ]; then
+              want="v${bare}-${r}"
+              if ! grep -Fxq -- "${want}" "${tmp}/main"; then
+                rev_missing="${rev_missing:+${rev_missing},}${image}:${want}"
+              fi
+              alias_done=1
+            fi
+            ;;
+        esac
+        case ",${builders}," in
+          *",osxcross,"*)
+            want="v${bare}-${r}-${codename}"
+            if ! grep -Fxq -- "${want}" "${tmp}/builder"; then
+              rev_missing="${rev_missing:+${rev_missing},}golang-cross-builder:${want}"
+            fi
+            if ! grep -Fxq -- "${want}" "${tmp}/main"; then
+              rev_missing="${rev_missing:+${rev_missing},}${image}:${want}"
+            fi
+            ;;
+        esac
+      done
+      if [ -n "${rev_missing}" ]; then
+        revision="${r}"
+        missing="${rev_missing}"
+        break
+      fi
     done
-    if [ -z "${missing}" ]; then
+    if [ -z "${revision}" ]; then
+      revision="${tag_rev}"
       status=published
     else
       status=incomplete

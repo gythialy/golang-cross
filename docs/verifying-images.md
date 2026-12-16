@@ -5,8 +5,8 @@ September 2026 onward the signing identity is the workflow that pushed them, at
 the **release tag** — `builder.yml@refs/tags/vX.Y.Z-N` for zig. Both workflows
 that can publish refuse to do so from a branch ref, so a tag identity is the only
 one they can produce. (The internal `golang-cross-tools` base image is also
-published during pre-merge builds and can legitimately carry a branch identity —
-it is not meant to be pinned.)
+published during pre-merge builds under a run-unique `pr-…` revision and can
+legitimately carry a branch identity — it is not meant to be pinned.)
 
 Substitute the version you are actually pinning — the example uses `v1.27.2-0`,
 which is only current as of writing:

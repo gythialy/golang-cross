@@ -117,7 +117,7 @@ jobs:
             for n in $(git tag -l "v${bare}-*" |
               sed -nE "s/^v${bare}-([0-9]+)$/\1/p" | sort -rn); do
               missing=$(bash scripts/missing-images.sh \
-                "${GITHUB_REPOSITORY_OWNER}" "$m" "$n" | tail -n +2 || true)
+                "${GITHUB_REPOSITORY_OWNER}" "$m" "$n" || true)
               [ -n "${missing}" ] || continue
               echo "revision ${n} of ${bare} is incomplete, resuming it:" >&2
               printf '%s\n' "${missing}" >&2
